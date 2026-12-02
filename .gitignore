@@ -31,9 +31,10 @@ ENV/
 env.bak
 venv.bak
 
-# Data & Reports (repo root only so src/agy_trader/data/ stays tracked)
+# Data, Reports & Local Research (repo root only so src/agy_trader/data/ stays tracked)
 /data/
 /reports/
+/research/
 *.db
 *.db-wal
 *.db-shm
