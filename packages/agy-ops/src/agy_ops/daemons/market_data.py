@@ -209,6 +209,45 @@ class MarketDataDaemon(DaemonRunner):
             return ensure_utc(prev_day_end_et)
         return now_utc
 
+    def _rebackfill_corporate_action_symbol(
+        self,
+        sym: str,
+        *,
+        now_utc: datetime,
+    ) -> tuple[int, str | None]:
+        """Rebuild a symbol's full adjusted 1d history after a corporate-action mismatch."""
+        provider = self._get_market_provider()
+        if provider is None:
+            return 0, "no_market_provider"
+
+        end_utc = self._canonical_daily_end(now_utc)
+        existing = self.bar_store.load_bars(sym, timeframe="1d")
+        default_start = end_utc - timedelta(days=520)
+        if not existing.empty:
+            existing_start = ensure_utc(existing["timestamp"].iloc[0].to_pydatetime()) - timedelta(
+                days=5
+            )
+            start_full = min(existing_start, default_start)
+            min_expected_rows = max(1, int(len(existing) * 0.9))
+        else:
+            start_full = default_start
+            min_expected_rows = 1
+
+        if start_full >= end_utc:
+            return 0, "invalid_date_range"
+
+        try:
+            fetched = provider.fetch_bars([sym], start=start_full, end=end_utc, timeframe="1d")
+            refetched = fetched.get(sym)
+            if refetched is None or refetched.empty:
+                return 0, "empty_refetch"
+            if len(refetched) < min_expected_rows:
+                return 0, f"short_refetch:{len(refetched)}<{min_expected_rows}"
+            rows = self.bar_store.save_bars(sym, refetched, timeframe="1d", allow_overwrite=True)
+            return rows, None
+        except Exception as exc:  # noqa: BLE001
+            return 0, str(exc)
+
     def _save_daily_bars_safe(
         self,
         bars_map: dict[str, Any],
@@ -228,14 +267,36 @@ class MarketDataDaemon(DaemonRunner):
                 msg = f"{sym}: {exc}"
                 alerts.append(msg)
                 logger.warning("corporate_action_mismatch", symbol=sym, error=str(exc))
+                rebackfilled_rows, rebackfill_err = self._rebackfill_corporate_action_symbol(
+                    sym, now_utc=now_utc
+                )
+                rebackfilled = rebackfill_err is None and rebackfilled_rows > 0
+                if rebackfilled:
+                    saved_rows += rebackfilled_rows
+                    logger.info(
+                        "corporate_action_rebackfilled",
+                        symbol=sym,
+                        rows=rebackfilled_rows,
+                    )
+                else:
+                    logger.warning(
+                        "corporate_action_rebackfill_failed",
+                        symbol=sym,
+                        error=rebackfill_err,
+                    )
+                event_details: dict[str, Any] = {
+                    "kind": "corporate_action_mismatch",
+                    "symbol": sym,
+                    "error": str(exc),
+                    "rebackfilled": rebackfilled,
+                    "rebackfilled_rows": rebackfilled_rows,
+                }
+                if rebackfill_err is not None:
+                    event_details["rebackfill_error"] = rebackfill_err
                 self.db.record_daemon_event(
                     self.daemon_name,
                     "error",
-                    {
-                        "kind": "corporate_action_mismatch",
-                        "symbol": sym,
-                        "error": str(exc),
-                    },
+                    event_details,
                     timestamp=now_utc,
                 )
         return saved_rows, alerts

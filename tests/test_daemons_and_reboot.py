@@ -466,7 +466,35 @@ def test_market_data_daemon_boot_gapfill_eod_and_corporate_action(tmp_path: Path
     assert eod_res["eod_ran"] is True
     assert eod_res["alerts_count"] == 1
     errs = db.get_daemon_events(daemon_name="market-data", event_type="error")
-    assert any(e["details"].get("kind") == "corporate_action_mismatch" for e in errs)
+    ca_errs = [e for e in errs if e["details"].get("kind") == "corporate_action_mismatch"]
+    assert ca_errs
+    assert ca_errs[-1]["details"].get("rebackfilled") is True
+    assert ca_errs[-1]["details"].get("rebackfilled_rows") == len(bad_spy)
+    # Verify SPY was atomically replaced with the adjusted bars
+    reloaded_spy = bar_store.load_bars("SPY", "1d")
+    assert len(reloaded_spy) == len(bad_spy)
+    assert float(reloaded_spy["close"].iloc[-1]) == pytest.approx(
+        float(bad_spy["close"].iloc[-1])
+    )
+    # Verify a full-history re-fetch was issued for SPY (not just the 7-day EOD window)
+    spy_refetch_calls = [c for c in market_prov.calls if c[0] == ["SPY"]]
+    assert spy_refetch_calls
+    assert (spy_refetch_calls[-1][2] - spy_refetch_calls[-1][1]).days >= 500
+
+    # Short/truncated refetch must NOT overwrite existing history
+    short_spy = bad_spy.tail(10).copy()
+    short_spy["close"] = short_spy["close"] * 0.9
+    short_spy["low"] = short_spy["low"] * 0.9
+    short_spy["open"] = short_spy["open"] * 0.9
+    short_spy["high"] = short_spy["high"] * 0.9
+    short_spy["vwap"] = short_spy["vwap"] * 0.9
+    market_prov.bars_map["SPY"] = short_spy
+    saved_short, alerts_short = daemon._save_daily_bars_safe(
+        {"SPY": short_spy}, now_utc=eod_dt + timedelta(days=1)
+    )
+    assert saved_short == 0
+    assert len(alerts_short) == 1
+    assert len(bar_store.load_bars("SPY", "1d")) == len(bad_spy)
 
     # Calling run_once again same session does not re-run EOD sync
     eod_res_2 = daemon.run_once(now_utc=datetime(2026, 11, 20, 21, 20, tzinfo=UTC))
