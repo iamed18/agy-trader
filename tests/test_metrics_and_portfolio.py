@@ -520,6 +520,39 @@ def test_alpaca_market_normalizes_1d_and_1h_before_filtering() -> None:
     assert float(df_1h["close"].iloc[0]) == 201.0
 
 
+def test_alpaca_market_1d_drops_weekend_and_holiday_23_5_bars() -> None:
+    """23/5 SIP bars emitted on Sunday night or NYSE holidays must be filtered out of 1d series."""
+    d_fri = datetime(2026, 12, 4, 0, 0, tzinfo=NY_TZ).astimezone(UTC)
+    d_sun = datetime(2026, 12, 6, 21, 0, tzinfo=NY_TZ).astimezone(UTC)  # Sun 21:00 ET
+    d_mon = datetime(2026, 12, 7, 0, 0, tzinfo=NY_TZ).astimezone(UTC)
+    d_xmas = datetime(2026, 12, 25, 0, 0, tzinfo=NY_TZ).astimezone(UTC)  # NYSE holiday
+
+    fake = _FakeBarClient(
+        {
+            "SPY": [
+                {"timestamp": d_fri, "open": 725, "high": 730, "low": 724, "close": 728, "volume": 100, "vwap": 727},
+                {"timestamp": d_sun, "open": 728, "high": 729, "low": 727, "close": 728.5, "volume": 50, "vwap": 728.2},
+                {"timestamp": d_mon, "open": 724, "high": 726, "low": 719, "close": 721, "volume": 200, "vwap": 722},
+                {"timestamp": d_xmas, "open": 721, "high": 722, "low": 720, "close": 721.5, "volume": 10, "vwap": 721.2},
+            ]
+        }
+    )
+    provider = AlpacaMarketDataProvider("k", "s", client=fake)  # type: ignore[arg-type]
+    out = provider.fetch_bars(
+        ["SPY"],
+        start=datetime(2026, 12, 4, 0, 0, tzinfo=UTC),
+        end=datetime(2026, 12, 31, 23, 59, tzinfo=UTC),
+        timeframe="1d",
+    )
+    df = out["SPY"]
+    assert len(df) == 2
+    assert [ts.to_pydatetime() for ts in df["timestamp"]] == [
+        datetime(2026, 12, 4, 16, 0, tzinfo=NY_TZ).astimezone(UTC),
+        datetime(2026, 12, 7, 16, 0, tzinfo=NY_TZ).astimezone(UTC),
+    ]
+    assert list(df["close"]) == [728.0, 721.0]
+
+
 def test_alpaca_market_rejects_corrupt_ohlcv() -> None:
     ts = datetime(2025, 3, 5, 0, 0, tzinfo=NY_TZ).astimezone(UTC)
     start = datetime(2025, 3, 1, 0, 0, tzinfo=UTC)
@@ -1107,5 +1140,65 @@ def test_norm_cdf_ppf_dsr_excess_sharpe_ew_and_markdown_rendering() -> None:
     )
     assert cash_metrics.excess_sharpe_ratio == 0.0
     assert cash_metrics.deflated_sharpe_prob is None
+
+
+def test_calendar_half_day_closes_cutoffs_and_latest_completed_session() -> None:
+    from datetime import date
+    from datetime import time as dt_time
+
+    from agy_trader.core.calendar import (
+        is_nyse_regular_open_at,
+        is_nyse_trading_day,
+        latest_completed_nyse_session_date,
+        nyse_rth_close_cutoff_et,
+        nyse_rth_close_et,
+    )
+
+    # Normal trading session (EST winter)
+    normal_day = date(2026, 12, 7)
+    assert nyse_rth_close_et(normal_day) == dt_time(16, 0)
+    assert nyse_rth_close_cutoff_et(normal_day) == dt_time(16, 10)
+    assert is_nyse_regular_open_at(datetime(2026, 12, 7, 15, 59, tzinfo=NY_TZ).astimezone(UTC)) is True
+    assert is_nyse_regular_open_at(datetime(2026, 12, 7, 16, 0, tzinfo=NY_TZ).astimezone(UTC)) is False
+    assert latest_completed_nyse_session_date(
+        datetime(2026, 12, 7, 16, 4, tzinfo=NY_TZ).astimezone(UTC)
+    ) == date(2026, 12, 4)
+    assert latest_completed_nyse_session_date(
+        datetime(2026, 12, 7, 16, 5, tzinfo=NY_TZ).astimezone(UTC)
+    ) == date(2026, 12, 7)
+
+    # DST summer regular session (EDT)
+    summer_day = date(2026, 6, 15)
+    assert is_nyse_regular_open_at(datetime(2026, 6, 15, 19, 59, tzinfo=UTC)) is True
+    assert is_nyse_regular_open_at(datetime(2026, 6, 15, 20, 0, tzinfo=UTC)) is False
+    assert summer_day.weekday() == 0
+
+    # NYSE early-close half-days: Black Friday, Christmas Eve, July 3 (when trading day)
+    black_friday = date(2026, 11, 27)
+    xmas_eve = date(2026, 12, 24)
+    july_3_2025 = date(2025, 7, 3)
+    for half_day in (black_friday, xmas_eve, july_3_2025):
+        assert nyse_rth_close_et(half_day) == dt_time(13, 0)
+        assert nyse_rth_close_cutoff_et(half_day) == dt_time(13, 10)
+
+    assert is_nyse_regular_open_at(datetime(2026, 11, 27, 12, 59, tzinfo=NY_TZ).astimezone(UTC)) is True
+    assert is_nyse_regular_open_at(datetime(2026, 11, 27, 13, 0, tzinfo=NY_TZ).astimezone(UTC)) is False
+    # At 13:04 ET half-day close isn't finalized -> falls back to Wednesday (skipping Thanksgiving 11-26)
+    assert latest_completed_nyse_session_date(
+        datetime(2026, 11, 27, 13, 4, tzinfo=NY_TZ).astimezone(UTC)
+    ) == date(2026, 11, 25)
+    # At 13:05 ET half-day close IS finalized without waiting until 16:05 ET
+    assert latest_completed_nyse_session_date(
+        datetime(2026, 11, 27, 13, 5, tzinfo=NY_TZ).astimezone(UTC)
+    ) == date(2026, 11, 27)
+
+    # Observed Friday holiday (July 3, 2026 when July 4 falls on Saturday)
+    observed_holiday = date(2026, 7, 3)
+    assert is_nyse_trading_day(observed_holiday) is False
+    assert is_nyse_regular_open_at(datetime(2026, 7, 3, 11, 0, tzinfo=NY_TZ).astimezone(UTC)) is False
+    assert latest_completed_nyse_session_date(
+        datetime(2026, 7, 3, 14, 0, tzinfo=NY_TZ).astimezone(UTC)
+    ) == date(2026, 7, 2)
+
 
 

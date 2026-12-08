@@ -370,3 +370,18 @@ th.num, td.num {
   border-color: rgba(248, 113, 113, 0.55);
   color: var(--red);
 }
+
+.order-err {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--red);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rebalance-meta {
+  margin-top: 10px;
+  font-size: 12px;
+}

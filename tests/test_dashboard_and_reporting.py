@@ -21,6 +21,7 @@ from agy_ops.reporting import (
     build_daily_summary,
     build_morning_plan,
     build_readiness_report,
+    render_cumulative_performance_png,
 )
 from agy_trader.core.config import load_app_config, load_universe
 from agy_trader.core.control_plane import ControlPlane
@@ -1009,3 +1010,485 @@ def test_reporting_hybrid_software_stops_and_readiness_escalation(tmp_path: Path
     stop_chk_crit = next(c for c in ready_crit["checks"] if c["name"] == "protective_stops")
     assert stop_chk_crit["severity"] == "critical"
     assert "MINI" in stop_chk_crit["message"]
+
+
+def test_readiness_strict_and_overdue_monthly_rebalance_and_failed_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    raw_strat = yaml.safe_load((REPO_CONFIG_DIR / "strategy.yaml").read_text(encoding="utf-8"))
+    raw_strat["strategy"]["rebalance_schedule"] = "monthly_first"
+    (cfg_dir / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+    (cfg_dir / "universe.yaml").write_text(
+        (REPO_CONFIG_DIR / "universe.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    now = datetime(2025, 12, 31, 20, 45, tzinfo=UTC)
+    db = _seed_operational_state(data_dir, now_utc=now)
+
+    import agy_ops.cli as ops_cli
+
+    orig_build_readiness = ops_cli.build_readiness_report
+    monkeypatch.setattr(
+        ops_cli,
+        "build_readiness_report",
+        lambda d, c, **kw: orig_build_readiness(d, c, now_utc=kw.get("now_utc") or now),
+    )
+
+    # Readiness is READY when healthy -> agy-ops readiness --strict exits 0
+    res_ok = runner.invoke(
+        ops_cli_app,
+        ["readiness", "--strict", "--data-dir", str(data_dir), "--config-dir", str(cfg_dir)],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+
+    # Remove completed rebalance events and replace with Nov inception snapshot + Dec failed_execution + failed live_order
+    with db._connect() as conn, conn:
+        conn.execute("DELETE FROM daemon_events WHERE event_type = 'rebalance'")
+        conn.execute("DELETE FROM live_orders")
+
+    db.insert_portfolio_snapshot(
+        timestamp=datetime(2025, 11, 28, 20, 40, tzinfo=UTC),
+        equity=99_000.0,
+        cash=99_000.0,
+        buying_power=99_000.0,
+        gross_exposure=0.0,
+        net_exposure=0.0,
+        daily_pnl_pct=0.0,
+        drawdown_pct=0.0,
+        high_water_mark=99_000.0,
+        spy_close=495.0,
+        ew50_index=99.0,
+    )
+
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {
+            "session_date": "2025-12-01",
+            "checkpoint": "15:40",
+            "status": "failed_execution",
+            "errors": ["MDT: 40310000 held_for_orders"],
+        },
+        timestamp=datetime(2025, 12, 1, 20, 40, tzinfo=UTC),
+    )
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {
+            "session_date": "2025-12-31",
+            "checkpoint": "15:40",
+            "status": "failed_execution",
+            "errors": ["MDT: 40310000 held_for_orders"],
+        },
+        timestamp=now - timedelta(minutes=5),
+    )
+    db.upsert_live_order(
+        client_order_id="agy:20251231:1540:MDT:S:p1m0",
+        run_id="rebal-fail",
+        symbol="MDT",
+        side="sell",
+        order_type="market",
+        qty=18.0,
+        status="error",
+        reference_price=90.0,
+        is_risk_reducing=True,
+        error_message="40310000 held_for_orders",
+        submitted_at=now - timedelta(minutes=5),
+        updated_at=now - timedelta(minutes=5),
+    )
+
+    crit = build_readiness_report(data_dir, cfg_dir, now_utc=now)
+    assert crit["status"] == "CRITICAL"
+    assert crit["rebalance_health"]["is_overdue"] is True
+    by_check = {c["name"]: c for c in crit["checks"]}
+    assert by_check["rebalance_health"]["severity"] == "critical"
+    assert by_check["order_execution_errors"]["severity"] == "critical"
+    assert by_check["daemon_errors_24h"]["severity"] == "critical"
+
+    # CLI --strict returns exit 2 on CRITICAL, 1 on DEGRADED
+    res_crit = runner.invoke(
+        ops_cli_app,
+        ["readiness", "--strict", "--data-dir", str(data_dir), "--config-dir", str(cfg_dir), "--json"],
+    )
+    assert res_crit.exit_code == 2
+
+    # Clear errors and pause new entries -> DEGRADED -> --strict exits 1
+    with db._connect() as conn, conn:
+        conn.execute("DELETE FROM live_orders")
+        conn.execute("DELETE FROM daemon_events")
+    ControlPlane(db).set_pause(True, actor="test", reason="manual pause")
+    res_deg = runner.invoke(
+        ops_cli_app,
+        ["readiness", "--strict", "--data-dir", str(data_dir), "--config-dir", str(cfg_dir)],
+    )
+    assert res_deg.exit_code == 1
+
+    # Re-add failed state at `now` for daily_summary and at `wall_now` for dashboard routes
+    ControlPlane(db).set_pause(False, actor="test", reason="resume")
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {
+            "session_date": "2025-12-01",
+            "checkpoint": "15:40",
+            "status": "failed_execution",
+            "errors": ["MDT: 40310000 held_for_orders"],
+        },
+        timestamp=datetime(2025, 12, 1, 20, 40, tzinfo=UTC),
+    )
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {
+            "session_date": "2025-12-31",
+            "checkpoint": "15:40",
+            "status": "failed_execution",
+            "errors": ["MDT: 40310000 held_for_orders"],
+        },
+        timestamp=now,
+    )
+    db.upsert_live_order(
+        client_order_id="agy:20251231:1540:MDT:S:p1m0",
+        run_id="rebal-fail",
+        symbol="MDT",
+        side="sell",
+        order_type="market",
+        qty=18.0,
+        status="error",
+        reference_price=90.0,
+        is_risk_reducing=True,
+        error_message="40310000 held_for_orders",
+        submitted_at=now,
+        updated_at=now,
+    )
+
+    daily = build_daily_summary(data_dir, cfg_dir, now_utc=now)
+    assert daily["todays_fills"] == []
+    assert len(daily["todays_failed_orders"]) == 1
+    assert daily["execution_health"]["monthly_rebalance_overdue"] is True
+    assert daily["execution_health"]["todays_failed_count"] == 1
+    assert "Failed / Unfilled Orders Today" in daily["markdown_summary"]
+    assert "40310000 held_for_orders" in daily["markdown_summary"]
+
+    wall_now = datetime.now(UTC)
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {
+            "session_date": wall_now.date().isoformat(),
+            "checkpoint": "15:40",
+            "status": "failed_execution",
+            "errors": ["MDT: 40310000 held_for_orders"],
+        },
+        timestamp=wall_now,
+    )
+    db.upsert_live_order(
+        client_order_id="agy:live:1540:MDT:S:p1m0",
+        run_id="rebal-fail-live",
+        symbol="MDT",
+        side="sell",
+        order_type="market",
+        qty=18.0,
+        status="error",
+        reference_price=90.0,
+        is_risk_reducing=True,
+        error_message="40310000 held_for_orders",
+        submitted_at=wall_now,
+        updated_at=wall_now,
+    )
+
+    app = create_dashboard_app(data_dir, cfg_dir)
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    ov = client.get("/api/overview").json()
+    assert ov["execution_health"]["failed_orders_48h_count"] == 1
+    assert ov["execution_health"]["latest_rebalance_status"] == "failed_execution"
+
+    health = client.get("/api/health").json()
+    assert health["last_rebalance"]["details"]["status"] == "failed_execution"
+    assert health["execution_health"]["daemon_errors_24h"] >= 1
+
+    orders = client.get("/api/orders").json()
+    assert orders["orders"][0]["status"] == "error"
+    assert orders["orders"][0]["error_message"] == "40310000 held_for_orders"
+
+
+def test_daily_summary_fallback_not_failed_event_error_and_midmonth_monthly_last(
+    tmp_path: Path,
+) -> None:
+    # 1) Routine limit->market fallback is NOT flagged as failed in build_daily_summary
+    data_dir = tmp_path / "data_fb"
+    now = datetime(2025, 12, 31, 20, 45, tzinfo=UTC)
+    db = _seed_operational_state(data_dir, now_utc=now)
+    with db._connect() as conn, conn:
+        conn.execute("DELETE FROM live_orders")
+
+    db.upsert_live_order(
+        client_order_id="agy:20251231:1540:AAPL:B:p2m0",
+        broker_order_id="brk-lim-1",
+        run_id="fb-run",
+        symbol="AAPL",
+        side="buy",
+        order_type="limit",
+        qty=10.0,
+        limit_price=200.0,
+        status="canceled",
+        filled_qty=0.0,
+        filled_avg_price=None,
+        reference_price=200.0,
+        is_risk_reducing=False,
+        submitted_at=now,
+        updated_at=now,
+    )
+    db.upsert_live_order(
+        client_order_id="agy:20251231:1540:AAPL:B:p2k0",
+        broker_order_id="brk-mkt-1",
+        run_id="fb-run",
+        symbol="AAPL",
+        side="buy",
+        order_type="market",
+        qty=10.0,
+        status="filled",
+        filled_qty=10.0,
+        filled_avg_price=200.1,
+        reference_price=200.0,
+        realized_slippage_bps=5.0,
+        is_risk_reducing=False,
+        submitted_at=now + timedelta(seconds=10),
+        updated_at=now + timedelta(seconds=10),
+    )
+
+    daily = build_daily_summary(data_dir, REPO_CONFIG_DIR, now_utc=now)
+    assert daily["todays_failed_orders"] == []
+    assert daily["execution_health"]["todays_failed_count"] == 0
+    assert len(daily["todays_fills"]) == 1
+    assert daily["todays_fills"][0]["client_order_id"] == "agy:20251231:1540:AAPL:B:p2k0"
+
+    # 2) Self-recovered rebalance clears old rebalance/execution_alert, while event_type="error" triggers CRITICAL
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {"session_date": "2025-12-31", "checkpoint": "15:40", "status": "failed_execution"},
+        timestamp=now - timedelta(minutes=10),
+    )
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {"session_date": "2025-12-31", "checkpoint": "15:40", "status": "completed"},
+        timestamp=now - timedelta(minutes=5),
+    )
+    r_recovered = build_readiness_report(data_dir, REPO_CONFIG_DIR, now_utc=now)
+    assert r_recovered["status"] == "READY"
+    assert next(c for c in r_recovered["checks"] if c["name"] == "daemon_errors_24h")["severity"] == "ok"
+
+    db.record_daemon_event(
+        "market-data",
+        "error",
+        {"message": "corporate action sync failed"},
+        timestamp=now - timedelta(minutes=1),
+    )
+    r_err = build_readiness_report(data_dir, REPO_CONFIG_DIR, now_utc=now)
+    assert r_err["status"] == "CRITICAL"
+    assert next(c for c in r_err["checks"] if c["name"] == "daemon_errors_24h")["severity"] == "critical"
+
+    # 3) Mid-month monthly_last deploy must NOT falsely flag prior month overdue
+    ml_data = tmp_path / "data_ml"
+    ml_cfg = tmp_path / "cfg_ml"
+    ml_cfg.mkdir(parents=True, exist_ok=True)
+    raw_strat = yaml.safe_load((REPO_CONFIG_DIR / "strategy.yaml").read_text(encoding="utf-8"))
+    raw_strat["strategy"]["rebalance_schedule"] = "monthly_last"
+    (ml_cfg / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+    (ml_cfg / "universe.yaml").write_text(
+        (REPO_CONFIG_DIR / "universe.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    eval_now = datetime(2025, 12, 15, 20, 45, tzinfo=UTC)
+    ml_db = _seed_operational_state(ml_data, now_utc=eval_now)
+    # Remove any snapshot prior to Dec 10 and record mid-month Dec 10 rebalance
+    with ml_db._connect() as conn, conn:
+        conn.execute("DELETE FROM portfolio_snapshots")
+        conn.execute("DELETE FROM daemon_events WHERE event_type = 'rebalance'")
+    ml_db.insert_portfolio_snapshot(
+        timestamp=datetime(2025, 12, 10, 20, 40, tzinfo=UTC),
+        equity=100_000.0,
+        cash=100_000.0,
+        buying_power=100_000.0,
+        gross_exposure=0.0,
+        net_exposure=0.0,
+        daily_pnl_pct=0.0,
+        drawdown_pct=0.0,
+        high_water_mark=100_000.0,
+        spy_close=500.0,
+        ew50_index=100.0,
+    )
+    ml_db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {"session_date": "2025-12-10", "checkpoint": "15:40", "status": "completed"},
+        timestamp=datetime(2025, 12, 10, 20, 40, tzinfo=UTC),
+    )
+    ml_ready = build_readiness_report(ml_data, ml_cfg, now_utc=eval_now)
+    assert ml_ready["rebalance_health"]["is_overdue"] is False
+
+
+def test_23_5_overnight_drift_rth_alignment_for_overview_curve_digest_and_chart(
+    tmp_path: Path,
+) -> None:
+    """Verify digests, PNG chart, /api/overview, and /api/equity-curve stay apples-to-apples during 23/5 overnight drift."""
+    from zoneinfo import ZoneInfo
+
+    ny_tz = ZoneInfo("America/New_York")
+    data_dir = tmp_path / "data_235_ui"
+    rth_day2 = datetime(2026, 12, 7, 15, 55, tzinfo=ny_tz).astimezone(UTC)
+    db = _seed_operational_state(data_dir, now_utc=rth_day2)
+    with db._connect() as conn, conn:
+        conn.execute("DELETE FROM portfolio_snapshots")
+
+    t_rth_1 = datetime(2026, 12, 4, 15, 55, tzinfo=ny_tz).astimezone(UTC)
+    t_rth_2 = datetime(2026, 12, 7, 15, 55, tzinfo=ny_tz).astimezone(UTC)
+    t_off_1 = datetime(2026, 12, 7, 23, 0, tzinfo=ny_tz).astimezone(UTC)
+    t_off_2 = datetime(2026, 12, 8, 1, 30, tzinfo=ny_tz).astimezone(UTC)
+
+    db.insert_portfolio_snapshot(
+        timestamp=t_rth_1,
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=150_000.0,
+        gross_exposure=0.5,
+        net_exposure=0.5,
+        daily_pnl_pct=0.0,
+        drawdown_pct=0.0,
+        high_water_mark=100_000.0,
+        spy_close=728.0,
+        ew50_index=100.0,
+        spmo_close=128.0,
+        qmom_close=68.0,
+    )
+    db.insert_portfolio_snapshot(
+        timestamp=t_rth_2,
+        equity=101_000.0,
+        cash=50_000.0,
+        buying_power=151_000.0,
+        gross_exposure=0.5,
+        net_exposure=0.5,
+        daily_pnl_pct=0.01,
+        drawdown_pct=-0.005,
+        high_water_mark=101_500.0,
+        spy_close=720.72,
+        ew50_index=101.0,
+        spmo_close=126.72,
+        qmom_close=67.32,
+    )
+    # Overnight 23/5 snapshots: live equity rallies to 105,000 while benchmarks stay frozen at RTH close
+    db.insert_portfolio_snapshot(
+        timestamp=t_off_1,
+        equity=103_000.0,
+        cash=50_000.0,
+        buying_power=153_000.0,
+        gross_exposure=0.5,
+        net_exposure=0.5,
+        daily_pnl_pct=0.03,
+        drawdown_pct=0.0,
+        high_water_mark=101_500.0,
+        spy_close=720.72,
+        ew50_index=101.0,
+        spmo_close=126.72,
+        qmom_close=67.32,
+    )
+    db.insert_portfolio_snapshot(
+        timestamp=t_off_2,
+        equity=105_000.0,
+        cash=50_000.0,
+        buying_power=155_000.0,
+        gross_exposure=0.5,
+        net_exposure=0.5,
+        daily_pnl_pct=0.05,
+        drawdown_pct=0.0,
+        high_water_mark=101_500.0,
+        spy_close=720.72,
+        ew50_index=101.0,
+        spmo_close=126.72,
+        qmom_close=67.32,
+    )
+
+    daily = build_daily_summary(data_dir, REPO_CONFIG_DIR, now_utc=t_off_2)
+    assert daily["equity"] == pytest.approx(101_000.0)
+    assert daily["live_equity"] == pytest.approx(105_000.0)
+    assert daily["cumulative_return_pct"] == pytest.approx(1.0)
+    assert daily["daily_return_pct"] == pytest.approx(1.0)
+
+    png_bytes = render_cumulative_performance_png(data_dir)
+    assert png_bytes is not None
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+    app = create_dashboard_app(data_dir, REPO_CONFIG_DIR)
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    ov = client.get("/api/overview").json()
+    assert ov["equity"] == pytest.approx(105_000.0)
+    assert ov["equity_session"] == "off_hours"
+    assert ov["rth_equity"] == pytest.approx(101_000.0)
+    assert ov["total_return_pct"] == pytest.approx(1.0)
+    assert ov["live_total_return_pct"] == pytest.approx(5.0)
+    assert ov["overnight_drift_pct"] == pytest.approx(((105_000.0 / 101_000.0) - 1.0) * 100.0, rel=1e-4)
+    assert ov["daily_pnl_pct"] == pytest.approx(1.0)
+
+    curve = client.get("/api/equity-curve?limit=100").json()["series"]
+    assert len(curve) == 2
+    assert curve[-1]["equity"] == pytest.approx(101_000.0)
+    assert curve[-1]["portfolio_index"] == pytest.approx(101.0)
+
+
+def test_daily_summary_includes_failed_stop_orders_without_affecting_fills(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data_stop_fail"
+    now = datetime(2025, 12, 31, 20, 45, tzinfo=UTC)
+    db = _seed_operational_state(data_dir, now_utc=now)
+    with db._connect() as conn, conn:
+        conn.execute("DELETE FROM live_orders")
+
+    # Successful filled stop should NOT appear in fills or failed orders; errored stop MUST appear in failed orders
+    db.upsert_live_order(
+        client_order_id="agy:20251231:1540:AAPL:S:stp1",
+        broker_order_id="brk-stp-ok",
+        run_id="r-stp",
+        symbol="AAPL",
+        side="sell",
+        order_type="stop",
+        qty=5.0,
+        stop_price=190.0,
+        status="filled",
+        filled_qty=5.0,
+        filled_avg_price=189.9,
+        reference_price=190.0,
+        is_risk_reducing=True,
+        submitted_at=now - timedelta(minutes=2),
+        updated_at=now - timedelta(minutes=2),
+    )
+    db.upsert_live_order(
+        client_order_id="agy:20251231:1540:MSFT:S:stp2",
+        run_id="r-stp",
+        symbol="MSFT",
+        side="sell",
+        order_type="stop",
+        qty=4.0,
+        stop_price=380.0,
+        status="error",
+        filled_qty=0.0,
+        reference_price=400.0,
+        is_risk_reducing=True,
+        error_message="MSFT: failed to submit GTC stop order",
+        submitted_at=now - timedelta(minutes=1),
+        updated_at=now - timedelta(minutes=1),
+    )
+
+    daily = build_daily_summary(data_dir, REPO_CONFIG_DIR, now_utc=now)
+    assert daily["todays_fills"] == []
+    assert len(daily["todays_failed_orders"]) == 1
+    assert daily["todays_failed_orders"][0]["symbol"] == "MSFT"
+    assert daily["todays_failed_orders"][0]["order_type"] == "stop"
+    assert "GTC stop" in (daily["todays_failed_orders"][0]["error_message"] or "")
+

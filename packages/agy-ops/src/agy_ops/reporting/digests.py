@@ -3,7 +3,7 @@ from __future__ import annotations
 import bisect
 import math
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from agy_trader.core.blackout import (
 from agy_trader.core.calendar import (
     is_nyse_rth_timestamp,
     is_nyse_trading_day,
+    nyse_rth_close_cutoff_et,
     nyse_trading_days_apart,
 )
 from agy_trader.core.config import AppConfig, EnvSettings, load_app_config, load_universe
@@ -52,6 +53,225 @@ def _safe_load_universe(config_dir: Path) -> list[Any]:
         return load_universe(config_dir)
     except (FileNotFoundError, OSError, ValueError):
         return []
+
+
+def _month_trading_days(year: int, month: int) -> list[date]:
+    days: list[date] = []
+    cur = date(year, month, 1)
+    while cur.month == month:
+        if is_nyse_trading_day(cur):
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def _evaluate_rebalance_schedule_health(
+    db: StateDB,
+    app_cfg: AppConfig,
+    now_utc: datetime,
+    dials: ControlDials,
+) -> dict[str, Any]:
+    """Evaluate rebalance cadence health, overdue schedules, and recent execution failures."""
+    now_et = now_utc.astimezone(NY_TZ)
+    today_et = now_et.date()
+    cadence = str(app_cfg.strategy.rebalance_schedule)
+
+    rebal_events = db.get_daemon_events(daemon_name="trader", event_type="rebalance", limit=100)
+    latest_rebalance = rebal_events[0] if rebal_events else None
+
+    def _ev_status(ev: Mapping[str, Any] | None) -> str:
+        if ev is None:
+            return ""
+        det = ev.get("details") or {}
+        raw = det.get("status") if isinstance(det, Mapping) else None
+        if raw is None:
+            raw = ev.get("status")
+        return str(raw or "").strip().lower()
+
+    def _is_clean_completed_rebalance(ev: Mapping[str, Any]) -> bool:
+        det = ev.get("details") or {}
+        if _ev_status(ev) not in {"completed", "ok", "success"}:
+            return False
+        if bool(det.get("paused", False)):
+            return False
+        if int(det.get("proposed_count", 0)) > 0 and int(det.get("approved_count", 0)) == 0:
+            return False
+        return not bool(det.get("errors"))
+
+    def _is_failed_rebalance(ev: Mapping[str, Any]) -> bool:
+        st = _ev_status(ev)
+        det = ev.get("details") or {}
+        if st in {"failed_execution", "error", "critical", "rejected_by_risk", "halted_blackout", "skipped_no_signals"}:
+            return True
+        return st == "completed" and (
+            bool(det.get("errors"))
+            or (int(det.get("proposed_count", 0)) > 0 and int(det.get("approved_count", 0)) == 0)
+        )
+
+    latest_completed = next(
+        (ev for ev in rebal_events if _is_clean_completed_rebalance(ev)),
+        None,
+    )
+
+    latest_completed_ts: datetime | None = None
+    latest_completed_session: str | None = None
+    if latest_completed is not None:
+        latest_completed_ts = ensure_utc(datetime.fromisoformat(latest_completed["timestamp"]))
+        det = latest_completed.get("details") or {}
+        latest_completed_session = (
+            str(det.get("session_date")) if det.get("session_date") else latest_completed_ts.astimezone(NY_TZ).date().isoformat()
+        )
+
+    failed_since_completed: list[dict[str, Any]] = []
+    for ev in rebal_events:
+        if ev is latest_completed:
+            break
+        if _is_failed_rebalance(ev):
+            failed_since_completed.append(ev)
+
+    first_snap = db.get_first_portfolio_snapshot()
+    latest_snap = db.get_latest_portfolio_snapshot()
+    first_activity_date: date | None = (
+        ensure_utc(datetime.fromisoformat(first_snap["timestamp"])).astimezone(NY_TZ).date()
+        if first_snap is not None
+        else None
+    )
+    latest_activity_date: date | None = (
+        ensure_utc(datetime.fromisoformat(latest_snap["timestamp"])).astimezone(NY_TZ).date()
+        if latest_snap is not None
+        else None
+    )
+    earliest_rebal_date: date | None = None
+    for ev in rebal_events:
+        det = ev.get("details") or {}
+        ev_d: date | None = None
+        if det.get("session_date"):
+            try:
+                ev_d = date.fromisoformat(str(det["session_date"]).strip())
+            except ValueError:
+                ev_d = None
+        if ev_d is None and ev.get("timestamp"):
+            ev_d = ensure_utc(datetime.fromisoformat(str(ev["timestamp"]))).astimezone(NY_TZ).date()
+        if ev_d is not None and (earliest_rebal_date is None or ev_d < earliest_rebal_date):
+            earliest_rebal_date = ev_d
+
+    active_start_candidates = [d for d in (first_activity_date, earliest_rebal_date) if d is not None]
+    earliest_active_date: date | None = min(active_start_candidates) if active_start_candidates else None
+    has_rebalance_history = bool(rebal_events)
+
+    def _system_active_by(target_day: date) -> bool:
+        if earliest_active_date is None:
+            return False
+        if has_rebalance_history:
+            return earliest_active_date <= target_day
+        if latest_activity_date is None:
+            return False
+        return earliest_active_date <= target_day and (today_et - latest_activity_date).days <= 30
+
+    completed_this_month = db.has_month_rebalance_completed(today_et.year, today_et.month)
+    close_cutoff_today = min(nyse_rth_close_cutoff_et(today_et), time(16, 0))
+    past_close_today = (not is_nyse_trading_day(today_et)) or (now_et.time() >= close_cutoff_today)
+    is_overdue = False
+    overdue_reason: str | None = None
+    expected_session_date: str | None = None
+
+    if cadence == "monthly_first":
+        month_tds = _month_trading_days(today_et.year, today_et.month)
+        first_td = month_tds[0] if month_tds else today_et
+        expected_session_date = first_td.isoformat()
+        past_window = (today_et > first_td) or (today_et == first_td and past_close_today)
+        if (
+            not completed_this_month
+            and not dials.pause_new_entries
+            and past_window
+            and _system_active_by(first_td)
+        ):
+            is_overdue = True
+            overdue_reason = (
+                f"Monthly rebalance for {today_et:%Y-%m} due on {first_td.isoformat()} has not completed"
+            )
+    elif cadence == "monthly_last":
+        month_tds = _month_trading_days(today_et.year, today_et.month)
+        last_td = month_tds[-1] if month_tds else today_et
+        past_cur = (today_et > last_td) or (today_et == last_td and past_close_today)
+        if past_cur:
+            expected_session_date = last_td.isoformat()
+            if (
+                not completed_this_month
+                and not dials.pause_new_entries
+                and _system_active_by(last_td)
+            ):
+                is_overdue = True
+                overdue_reason = (
+                    f"Month-end rebalance for {today_et:%Y-%m} due on {last_td.isoformat()} has not completed"
+                )
+        else:
+            prev_y, prev_m = (today_et.year - 1, 12) if today_et.month == 1 else (today_et.year, today_et.month - 1)
+            prev_tds = _month_trading_days(prev_y, prev_m)
+            prev_last_td = prev_tds[-1] if prev_tds else date(prev_y, prev_m, 1)
+            expected_session_date = prev_last_td.isoformat()
+            if (
+                not db.has_month_rebalance_completed(prev_y, prev_m)
+                and not dials.pause_new_entries
+                and _system_active_by(prev_last_td)
+            ):
+                is_overdue = True
+                overdue_reason = (
+                    f"Prior month-end rebalance for {prev_y:04d}-{prev_m:02d} due on {prev_last_td.isoformat()} has not completed"
+                )
+    elif cadence == "every_n_days":
+        n_days = max(1, int(app_cfg.strategy.rebalance_every_n_days))
+        last_comp_date: date | None = None
+        if latest_completed_session is not None:
+            try:
+                last_comp_date = date.fromisoformat(latest_completed_session)
+            except ValueError:
+                last_comp_date = None
+        if last_comp_date is not None:
+            elapsed = nyse_trading_days_apart(last_comp_date, today_et)
+            if (
+                not dials.pause_new_entries
+                and (elapsed > n_days or (elapsed == n_days and past_close_today))
+            ):
+                is_overdue = True
+                overdue_reason = (
+                    f"Rebalance due every {n_days} trading day(s); last completed {last_comp_date.isoformat()} ({elapsed} trading days ago)"
+                )
+        elif earliest_active_date is not None and not dials.pause_new_entries:
+            elapsed_since_start = nyse_trading_days_apart(earliest_active_date, today_et)
+            if _system_active_by(earliest_active_date) and (
+                elapsed_since_start > n_days or (elapsed_since_start == n_days and past_close_today)
+            ):
+                is_overdue = True
+                overdue_reason = (
+                    f"Rebalance due every {n_days} trading day(s); no completed rebalance recorded since {earliest_active_date.isoformat()}"
+                )
+
+    latest_status = _ev_status(latest_rebalance) or None
+    latest_details = (latest_rebalance.get("details") or {}) if latest_rebalance is not None else {}
+    latest_session = str(latest_details.get("session_date")) if latest_details.get("session_date") else None
+    latest_failed = _is_failed_rebalance(latest_rebalance) if latest_rebalance is not None else False
+    latest_error: str | None = None
+    if latest_rebalance is not None and latest_failed:
+        errs = list(latest_details.get("errors") or [])
+        latest_error = str(errs[0]) if errs else (str(latest_details.get("reason") or "") or f"status={latest_status}")
+
+    return {
+        "frequency": cadence,
+        "completed_this_month": completed_this_month,
+        "expected_session_date": expected_session_date,
+        "is_overdue": is_overdue,
+        "overdue_reason": overdue_reason,
+        "latest_status": latest_status,
+        "latest_failed": latest_failed,
+        "latest_session_date": latest_session,
+        "latest_timestamp": latest_rebalance["timestamp"] if latest_rebalance is not None else None,
+        "latest_completed_at": latest_completed["timestamp"] if latest_completed is not None else None,
+        "latest_completed_ts": latest_completed_ts,
+        "latest_completed_session_date": latest_completed_session,
+        "latest_error": latest_error,
+        "failed_attempts_since_last_success": len(failed_since_completed),
+    }
 
 
 def _active_model(settings: EnvSettings) -> str:
@@ -386,6 +606,134 @@ def build_readiness_report(
     else:
         _add_check("blackout_period", "ok", "No active BLACKOUT_PERIOD restrictions")
 
+    # 10. Scheduled rebalance health & overdue verification
+    rebal_health = _evaluate_rebalance_schedule_health(db, app_cfg, now, dials)
+    latest_status = str(rebal_health["latest_status"] or "").lower()
+    if rebal_health["is_overdue"]:
+        extra = (
+            f" (latest={rebal_health['latest_status']} on {rebal_health['latest_session_date']}; "
+            f"failed_attempts={rebal_health['failed_attempts_since_last_success']})"
+            if rebal_health["latest_status"] is not None
+            else ""
+        )
+        _add_check(
+            "rebalance_health",
+            "critical",
+            f"{rebal_health['overdue_reason']}{extra}",
+            **{k: v for k, v in rebal_health.items() if k != "latest_completed_ts"},
+        )
+    elif rebal_health["latest_failed"]:
+        _add_check(
+            "rebalance_health",
+            "critical",
+            (
+                f"Latest rebalance ({rebal_health['latest_session_date'] or 'unknown'}) failed: "
+                f"{rebal_health['latest_error'] or latest_status}"
+            ),
+            **{k: v for k, v in rebal_health.items() if k != "latest_completed_ts"},
+        )
+    elif rebal_health["failed_attempts_since_last_success"] > 0:
+        _add_check(
+            "rebalance_health",
+            "degraded",
+            (
+                f"{rebal_health['failed_attempts_since_last_success']} failed rebalance attempt(s) "
+                f"since last completion ({rebal_health['latest_completed_session_date'] or 'never'})"
+            ),
+            **{k: v for k, v in rebal_health.items() if k != "latest_completed_ts"},
+        )
+    else:
+        last_done = rebal_health["latest_completed_session_date"] or "none recorded"
+        _add_check(
+            "rebalance_health",
+            "ok",
+            f"Rebalance schedule healthy (frequency={rebal_health['frequency']}, last_completed={last_done})",
+            **{k: v for k, v in rebal_health.items() if k != "latest_completed_ts"},
+        )
+
+    # 11. Failed live orders (48h lookback, filtered to failures after last completed rebalance)
+    failed_orders_48h = db.get_failed_live_orders(since_utc=now - timedelta(hours=48), limit=50)
+    latest_completed_ts = rebal_health["latest_completed_ts"]
+    unresolved_failed_orders = [
+        ord_row
+        for ord_row in failed_orders_48h
+        if latest_completed_ts is None
+        or ensure_utc(datetime.fromisoformat(ord_row["updated_at"])) > latest_completed_ts
+    ]
+    if unresolved_failed_orders:
+        syms_preview = ", ".join(
+            f"{o['symbol']}({o['status']})" for o in unresolved_failed_orders[:6]
+        )
+        suffix = f" +{len(unresolved_failed_orders) - 6} more" if len(unresolved_failed_orders) > 6 else ""
+        _add_check(
+            "order_execution_errors",
+            "critical",
+            f"{len(unresolved_failed_orders)} failed/gated live order(s) in last 48h: {syms_preview}{suffix}",
+            failed_count=len(unresolved_failed_orders),
+        )
+    else:
+        _add_check(
+            "order_execution_errors",
+            "ok",
+            "No unresolved failed live orders in last 48h",
+            failed_count=0,
+        )
+
+    # 12. Daemon error/critical events in last 24h (clear recovered rebalance/execution_alert events older than latest clean rebalance)
+    recent_events_24h = db.get_recent_daemon_events_since(now - timedelta(hours=24), limit=200)
+
+    def _daemon_event_status(ev: Mapping[str, Any]) -> str:
+        det = ev.get("details") or {}
+        raw = det.get("status") if isinstance(det, Mapping) else None
+        if raw is None:
+            raw = ev.get("status")
+        return str(raw or "").strip().lower()
+
+    def _is_unresolved_daemon_error(ev: Mapping[str, Any]) -> bool:
+        ev_type = str(ev.get("event_type", "")).lower()
+        det = ev.get("details") or {}
+        ev_st = _daemon_event_status(ev)
+        ev_ts = ensure_utc(datetime.fromisoformat(ev["timestamp"]))
+        if (
+            latest_completed_ts is not None
+            and ev_ts <= latest_completed_ts
+            and ev_type in {"rebalance", "execution_alert"}
+        ):
+            return False
+        if ev_type == "error":
+            return True
+        if ev_type == "execution_alert":
+            return True
+        if ev_type == "software_stop":
+            return bool(det.get("errors"))
+        if ev_type == "rebalance":
+            return (
+                ev_st in {"failed_execution", "error", "critical", "rejected_by_risk", "halted_blackout"}
+                or (ev_st == "completed" and bool(det.get("errors")))
+            )
+        return ev_st in {"error", "critical", "failed_execution"}
+
+    error_events_24h = [ev for ev in recent_events_24h if _is_unresolved_daemon_error(ev)]
+    if error_events_24h:
+        latest_ev = error_events_24h[0]
+        latest_ev_st = _daemon_event_status(latest_ev) or str(latest_ev.get("event_type", "error"))
+        _add_check(
+            "daemon_errors_24h",
+            "critical",
+            (
+                f"{len(error_events_24h)} daemon error event(s) in last 24h "
+                f"(latest={latest_ev['daemon_name']}:{latest_ev['event_type']}/{latest_ev_st})"
+            ),
+            error_event_count=len(error_events_24h),
+        )
+    else:
+        _add_check(
+            "daemon_errors_24h",
+            "ok",
+            "0 daemon error events in last 24h",
+            error_event_count=0,
+        )
+
     severities = {c["severity"] for c in checks}
     if "critical" in severities:
         status = "CRITICAL"
@@ -393,6 +741,8 @@ def build_readiness_report(
         status = "DEGRADED"
     else:
         status = "READY"
+
+    public_rebal_health = {k: v for k, v in rebal_health.items() if k != "latest_completed_ts"}
 
     return {
         "generated_at": now.isoformat(),
@@ -402,10 +752,15 @@ def build_readiness_report(
         "checks": checks,
         "issues": issues,
         "blackout": blackout.to_status_dict(),
+        "rebalance_health": public_rebal_health,
+        "failed_orders_48h": unresolved_failed_orders,
         "summary": {
             "parquet_symbols": present_syms,
             "open_positions": len(positions),
             "unscored_news": unscored,
+            "failed_orders_48h": len(unresolved_failed_orders),
+            "daemon_errors_24h": len(error_events_24h),
+            "monthly_rebalance_overdue": bool(rebal_health["is_overdue"]),
             **counts,
         },
     }
@@ -612,22 +967,15 @@ def _pick_latest_session_snap(
     return trading_rows[-1] if trading_rows else rows[-1]
 
 
-def select_benchmark_session_snapshots(
+def _select_session_snapshots(
     snaps: Sequence[Mapping[str, Any]],
     as_of_date_et: date,
+    has_valid_value: Any,
 ) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
-    """Select current and prior trading-session benchmark mark snapshots.
-
-    Prefers NYSE regular-trading-hour marks (09:30 ET through close + 10m grace)
-    to avoid extended-hours/weekend/holiday wide stub quotes, while falling back
-    cleanly for synthetic tests with arbitrary timestamps.
-    """
+    """Select current and prior trading-session snapshots (RTH-preferred)."""
     parsed: list[tuple[Mapping[str, Any], datetime, date]] = []
     for snap in snaps:
-        if not any(
-            snap.get(k) is not None
-            for k in ("spy_close", "ew50_index", "spmo_close", "qmom_close")
-        ):
+        if not has_valid_value(snap):
             continue
         raw_ts = snap.get("timestamp")
         if raw_ts is None:
@@ -647,14 +995,53 @@ def select_benchmark_session_snapshots(
         return (None, None)
 
     eligible = [row for row in parsed if row[2] <= as_of_date_et] or parsed
-    cur_bench_snap, _, cur_date = _pick_latest_session_snap(eligible)
+    cur_snap, _, cur_date = _pick_latest_session_snap(eligible)
 
     prior = [row for row in eligible if row[2] < cur_date]
     if not prior:
-        return (cur_bench_snap, None)
+        return (cur_snap, None)
 
-    prev_bench_snap, _, _ = _pick_latest_session_snap(prior)
-    return (cur_bench_snap, prev_bench_snap)
+    prev_snap, _, _ = _pick_latest_session_snap(prior)
+    return (cur_snap, prev_snap)
+
+
+def _has_positive_equity(snap: Mapping[str, Any]) -> bool:
+    raw_eq = snap.get("equity")
+    if raw_eq is None:
+        return False
+    try:
+        eq_val = float(raw_eq)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(eq_val) and eq_val > 0.0
+
+
+def _has_benchmark_mark(snap: Mapping[str, Any]) -> bool:
+    return any(
+        snap.get(k) is not None
+        for k in ("spy_close", "ew50_index", "spmo_close", "qmom_close")
+    )
+
+
+def select_portfolio_session_snapshots(
+    snaps: Sequence[Mapping[str, Any]],
+    as_of_date_et: date,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """Select current and prior trading-session portfolio equity snapshots (RTH-preferred)."""
+    return _select_session_snapshots(snaps, as_of_date_et, _has_positive_equity)
+
+
+def select_benchmark_session_snapshots(
+    snaps: Sequence[Mapping[str, Any]],
+    as_of_date_et: date,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """Select current and prior trading-session benchmark mark snapshots.
+
+    Prefers NYSE regular-trading-hour marks (09:30 ET through close + 10m grace)
+    to avoid extended-hours/weekend/holiday wide stub quotes, while falling back
+    cleanly for synthetic tests with arbitrary timestamps.
+    """
+    return _select_session_snapshots(snaps, as_of_date_et, _has_benchmark_mark)
 
 
 def resolve_snapshot_benchmark_mark(
@@ -736,9 +1123,14 @@ def build_daily_summary(
     latest_snap = db.get_latest_portfolio_snapshot() if db is not None else None
     recent_snaps = db.get_portfolio_snapshots(limit=2000) if db is not None else []
 
-    equity = float(latest_snap["equity"]) if latest_snap else app_cfg.backtest.initial_capital
-    daily_return_pct = float(latest_snap["daily_pnl_pct"]) * 100.0 if latest_snap else 0.0
-    drawdown_pct = float(latest_snap["drawdown_pct"]) * 100.0 if latest_snap else 0.0
+    cur_port_snap, _ = select_portfolio_session_snapshots(recent_snaps, today_et)
+    if cur_port_snap is None:
+        cur_port_snap = latest_snap
+
+    equity = float(cur_port_snap["equity"]) if cur_port_snap else app_cfg.backtest.initial_capital
+    live_equity = float(latest_snap["equity"]) if latest_snap else equity
+    daily_return_pct = float(cur_port_snap["daily_pnl_pct"]) * 100.0 if cur_port_snap else 0.0
+    drawdown_pct = float(cur_port_snap["drawdown_pct"]) * 100.0 if cur_port_snap else 0.0
     halt_pct = -app_cfg.risk.max_drawdown_halt_pct * 100.0
     drawdown_headroom_pct = round(drawdown_pct - halt_pct, 4)
 
@@ -803,17 +1195,42 @@ def build_daily_summary(
         spmo_cum_pct = None
         qmom_cum_pct = None
 
-    # Today's fills & slippage vs backtest budget
+    # Today's fills vs failed orders & slippage vs backtest budget
+    _FAILED_ORDER_STATUSES = {
+        "error",
+        "rejected",
+        "blocked_blackout",
+        "skipped_pass1_gate",
+        "suspended",
+        "replaced",
+    }
     todays_fills: list[dict[str, Any]] = []
+    todays_failed_orders: list[dict[str, Any]] = []
     slippages: list[float] = []
     budgets: list[float] = []
     if db is not None:
+        day_orders: list[dict[str, Any]] = []
+        fallback_parent_cids: set[str] = set()
+        filled_market_keys: set[tuple[str, str, str]] = set()
         for ord_row in db.get_recent_live_orders(limit=200):
             sub_dt = ensure_utc(datetime.fromisoformat(ord_row["submitted_at"]))
             if sub_dt.astimezone(NY_TZ).date() != today_et:
                 continue
-            if ord_row["order_type"] == "stop":
+            day_orders.append(ord_row)
+            if str(ord_row.get("order_type") or "").lower() == "stop":
                 continue
+            cid = str(ord_row.get("client_order_id") or "")
+            if ":p1k" in cid or ":p2k" in cid:
+                fallback_parent_cids.add(cid.replace(":p1k", ":p1m").replace(":p2k", ":p2m"))
+            if (
+                str(ord_row.get("order_type") or "").lower() == "market"
+                and float(ord_row.get("filled_qty") or 0.0) > 0.0
+            ):
+                filled_market_keys.add(
+                    (str(ord_row.get("run_id") or ""), str(ord_row["symbol"]).upper(), str(ord_row.get("side") or "").lower())
+                )
+
+        for ord_row in day_orders:
             sym = str(ord_row["symbol"]).upper()
             atype = asset_types.get(sym, AssetType.equity)
             budget = (
@@ -821,6 +1238,33 @@ def build_daily_summary(
                 if atype == AssetType.etf
                 else app_cfg.backtest.equity_slippage_bps
             )
+            ord_type = str(ord_row.get("order_type") or "").lower()
+            ord_status = str(ord_row.get("status") or "").lower()
+            filled_qty = float(ord_row.get("filled_qty") or 0.0)
+            has_error_msg = bool(str(ord_row.get("error_message") or "").strip())
+            cid = str(ord_row.get("client_order_id") or "")
+            mkt_key = (str(ord_row.get("run_id") or ""), sym, str(ord_row.get("side") or "").lower())
+            has_market_fallback = (
+                ord_type != "stop"
+                and (cid in fallback_parent_cids or mkt_key in filled_market_keys)
+            )
+
+            is_failed = (
+                has_error_msg
+                or ord_status in _FAILED_ORDER_STATUSES
+                or (
+                    ord_type != "stop"
+                    and ord_status in {"canceled", "expired"}
+                    and filled_qty <= 0.0
+                    and not has_market_fallback
+                )
+            )
+            if is_failed:
+                todays_failed_orders.append({**ord_row, "backtest_budget_bps": budget})
+                if filled_qty <= 0.0 or ord_type == "stop":
+                    continue
+            if ord_type == "stop" or filled_qty <= 0.0:
+                continue
             slip = ord_row["realized_slippage_bps"]
             if slip is not None:
                 slippages.append(float(slip))
@@ -891,22 +1335,74 @@ def build_daily_summary(
         blackout_summary_str = f"Frozen={', '.join(sorted(blackout.frozen_symbols))}{etf_note}"
     else:
         blackout_summary_str = "None"
+
+    readiness = build_readiness_report(
+        resolved_data,
+        resolved_config,
+        now_utc=now,
+    )
+    rebal_health = readiness.get("rebalance_health") or {}
+    critical_issues = [i for i in readiness.get("issues", ()) if i.get("severity") == "critical"]
+    execution_health: dict[str, Any] = {
+        "readiness_status": readiness["status"],
+        "issue_count": len(readiness.get("issues", ())),
+        "critical_issue_count": len(critical_issues),
+        "issues": readiness.get("issues", ()),
+        "todays_failed_count": len(todays_failed_orders),
+        "failed_orders_48h_count": len(readiness.get("failed_orders_48h") or ()),
+        "failed_orders_48h": readiness.get("failed_orders_48h") or [],
+        "daemon_errors_24h": int((readiness.get("summary") or {}).get("daemon_errors_24h", 0)),
+        "monthly_rebalance_overdue": bool(rebal_health.get("is_overdue")),
+        "rebalance_overdue_reason": rebal_health.get("overdue_reason"),
+        "latest_rebalance_status": rebal_health.get("latest_status"),
+        "latest_rebalance_session_date": rebal_health.get("latest_session_date"),
+        "latest_rebalance_error": rebal_health.get("latest_error"),
+        "latest_completed_rebalance_session": rebal_health.get("latest_completed_session_date"),
+    }
+
+    rebal_status_text = (
+        f"OVERDUE ({rebal_health['overdue_reason']})"
+        if rebal_health.get("is_overdue")
+        else (
+            f"FAILED ({rebal_health.get('latest_error') or rebal_health.get('latest_status')})"
+            if str(rebal_health.get("latest_status") or "").lower() in {"failed_execution", "error", "critical"}
+            else f"OK (last completed: {rebal_health.get('latest_completed_session_date') or 'none recorded'})"
+        )
+    )
     md_lines = [
         f"# agy-trader Daily Close Summary ({today_str})",
         "",
+        f"- **System Health:** {readiness['status']} ({len(readiness.get('issues', ()))} issue(s))",
+        f"- **Rebalance Status:** {rebal_status_text}",
         f"- **Equity:** ${equity:,.2f}",
         f"- **Daily Return:** {daily_return_pct:+.2f}% (SPY: {spy_daily_str}, EW-50: {ew_daily_str}, SPMO: {spmo_daily_str}, QMOM: {qmom_daily_str})",
         f"- **Cumulative Return:** {cum_return_pct:+.2f}% (since first trade — SPY: {spy_cum_str}, EW-50: {ew_cum_str}, SPMO: {spmo_cum_str}, QMOM: {qmom_cum_str})",
         f"- **Drawdown:** {drawdown_pct:.2f}% (Headroom to {halt_pct:.1f}% halt: {drawdown_headroom_pct:.2f}%)",
-        f"- **15:40 ET Fills:** {len(todays_fills)} order(s) | Mean Slippage: {slip_text}",
+        f"- **15:40 ET Fills:** {len(todays_fills)} filled, {len(todays_failed_orders)} failed | Mean Slippage: {slip_text}",
         f"- **Open Positions:** {len(enriched_positions)}",
         f"- **BLACKOUT_PERIOD Compliance:** {blackout_summary_str}",
     ]
+    if todays_failed_orders:
+        md_lines.append("")
+        md_lines.append("## Failed / Unfilled Orders Today")
+        for ord_row in todays_failed_orders:
+            err_txt = ord_row.get("error_message") or "no error detail recorded"
+            md_lines.append(
+                f"- **{ord_row['symbol']}** {ord_row['side']} qty={float(ord_row['qty']):.4f} "
+                f"[{ord_row['status']}]: {err_txt}"
+            )
+    elif readiness.get("issues"):
+        md_lines.append("")
+        md_lines.append("## Readiness Issues")
+        for iss in readiness["issues"]:
+            md_lines.append(f"- **[{iss['severity'].upper()}] {iss['check']}:** {iss['message']}")
 
     return {
         "generated_at": now.isoformat(),
         "session_date_et": today_str,
         "equity": equity,
+        "live_equity": live_equity,
+        "portfolio_anchor_timestamp": cur_port_snap["timestamp"] if cur_port_snap is not None else None,
         "daily_return_pct": round(daily_return_pct, 4),
         "spy_daily_return_pct": spy_daily_pct,
         "ew50_daily_return_pct": ew_daily_pct,
@@ -923,11 +1419,13 @@ def build_daily_summary(
         "drawdown_headroom_pct": drawdown_headroom_pct,
         "blackout": blackout.to_status_dict(),
         "todays_fills": todays_fills,
+        "todays_failed_orders": todays_failed_orders,
         "mean_realized_slippage_bps": mean_slip_bps,
         "mean_backtest_budget_bps": mean_budget_bps,
         "positions": enriched_positions,
         "notable_news": notable_news,
         "notable_forward_feeds": notable_fwd,
         "notable_sec_filings": notable_sec,
+        "execution_health": execution_health,
         "markdown_summary": "\n".join(md_lines),
     }

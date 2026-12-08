@@ -17,7 +17,11 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockSnapshotRequest
 
 from agy_trader.core.blackout import NON_EQUITY_ETF_SECTORS
-from agy_trader.core.calendar import is_nyse_trading_day
+from agy_trader.core.calendar import (
+    is_nyse_trading_day,
+    latest_completed_nyse_session_date,
+    nyse_rth_close_et,
+)
 from agy_trader.core.config import EnvSettings, load_app_config, load_universe
 from agy_trader.core.models import AssetType, ensure_utc
 from agy_trader.data.alpaca_market import AlpacaMarketDataProvider
@@ -200,14 +204,9 @@ class MarketDataDaemon(DaemonRunner):
         return bool(fn())
 
     def _canonical_daily_end(self, now_utc: datetime) -> datetime:
-        """Avoid persisting incomplete today's 1d bar before 16:05 ET."""
-        now_et = now_utc.astimezone(NY_TZ)
-        if is_nyse_trading_day(now_et.date()) and now_et.time() < dt_time(16, 5):
-            prev_day_end_et = datetime.combine(
-                now_et.date() - timedelta(days=1), dt_time(23, 59, 59), tzinfo=NY_TZ
-            )
-            return ensure_utc(prev_day_end_et)
-        return now_utc
+        """Clamp 1d bar queries to 16:00 ET of the latest finalized NYSE session (blocks 23/5 evening rollover)."""
+        completed_date = latest_completed_nyse_session_date(now_utc)
+        return ensure_utc(datetime.combine(completed_date, dt_time(16, 0), tzinfo=NY_TZ))
 
     def _rebackfill_corporate_action_symbol(
         self,
@@ -635,9 +634,13 @@ class MarketDataDaemon(DaemonRunner):
             self._last_eod_attempt_at is None
             or (now - self._last_eod_attempt_at).total_seconds() >= self.eod_retry_interval_seconds
         )
+        eod_ready_t = (
+            datetime.combine(now_et.date(), nyse_rth_close_et(now_et.date()))
+            + timedelta(minutes=5)
+        ).time()
         if (
             is_nyse_trading_day(now_et.date())
-            and now_et.time() >= dt_time(16, 5)
+            and now_et.time() >= eod_ready_t
             and self._last_eod_session_date != session_date
             and eod_retry_ready
         ):
@@ -651,10 +654,11 @@ class MarketDataDaemon(DaemonRunner):
                         if self._use_consolidated_yf_for_comparison_benchmarks()
                         else all_mark_symbols
                     )
+                    eod_end_utc = self._canonical_daily_end(now)
                     fetched = provider.fetch_bars(
                         eod_fetch_syms,
-                        start=now - timedelta(days=7),
-                        end=now,
+                        start=eod_end_utc - timedelta(days=7),
+                        end=eod_end_utc,
                         timeframe="1d",
                     )
                     eod_bars_saved, eod_alerts = self._save_daily_bars_safe(

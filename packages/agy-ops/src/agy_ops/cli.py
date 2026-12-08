@@ -118,23 +118,35 @@ def readiness_cmd(
     data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Override data directory")] = None,
     config_dir: Annotated[Path | None, typer.Option("--config-dir", help="Override config directory")] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict/--no-strict",
+            "--fail-on-issues",
+            help="Exit 1 on DEGRADED or 2 on CRITICAL readiness status",
+        ),
+    ] = False,
 ) -> None:
     """Run deterministic pre-market and daemon readiness checks."""
     _, resolved_data, resolved_config = _resolve_paths(ctx, data_dir, config_dir)
     report = build_readiness_report(resolved_data, resolved_config)
     if json_output:
         _emit_json(report)
-        return
-
-    table = Table(title=f"agy-ops Readiness ({report['status']})")
-    table.add_column("Check", style="cyan")
-    table.add_column("Severity")
-    table.add_column("Message")
-    for chk in report["checks"]:
-        sev = chk["severity"]
-        style = "green" if sev == "ok" else ("yellow" if sev == "degraded" else "red")
-        table.add_row(chk["name"], f"[{style}]{sev}[/{style}]", chk["message"])
-    console.print(table)
+    else:
+        table = Table(title=f"agy-ops Readiness ({report['status']})")
+        table.add_column("Check", style="cyan")
+        table.add_column("Severity")
+        table.add_column("Message")
+        for chk in report["checks"]:
+            sev = chk["severity"]
+            style = "green" if sev == "ok" else ("yellow" if sev == "degraded" else "red")
+            table.add_row(chk["name"], f"[{style}]{sev}[/{style}]", chk["message"])
+        console.print(table)
+    if strict:
+        if report["status"] == "CRITICAL":
+            raise typer.Exit(code=2)
+        if report["status"] == "DEGRADED":
+            raise typer.Exit(code=1)
 
 
 @app.command("morning-plan")

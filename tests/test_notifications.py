@@ -14,6 +14,7 @@ from agy_ops.cli import app as ops_cli_app
 from agy_ops.notifications import (
     DiscordWebhookNotifier,
     build_daily_summary_discord_embed,
+    build_execution_alert_discord_embed,
     build_morning_discord_embed,
     build_test_discord_embed,
     redact_webhook_url,
@@ -792,3 +793,91 @@ def test_notifier_multipart_png_attachment_and_close_cli_chart(
     assert b"\x89PNG\r\n\x1a\n" in body_bytes
     assert b'"attachments": [{"id": 0, "filename": "cumulative_performance.png"}]' in body_bytes
     assert b'"url": "attachment://cumulative_performance.png"' in body_bytes
+
+
+def test_execution_alert_embed_and_daily_close_alert_escalation() -> None:
+    rebal_embed = build_execution_alert_discord_embed(
+        kind="rebalance_failed",
+        session_date="2026-12-07",
+        checkpoint="15:40",
+        status="failed_execution",
+        proposed_count=8,
+        approved_count=8,
+        filled_count=4,
+        failed_count=1,
+        gated_count=3,
+        errors=["MDT: 40310000 held_for_orders"],
+    )
+    assert rebal_embed["color"] == 0xEF4444
+    assert "[ALERT] Trade Execution Failed" in rebal_embed["title"]
+    assert any(f["name"] == "Order Counts" and "Gated: `3`" in f["value"] for f in rebal_embed["fields"])
+    assert any(f["name"] == "Failure Details" and "40310000" in f["value"] for f in rebal_embed["fields"])
+
+    missed_embed = build_execution_alert_discord_embed(
+        kind="rebalance_window_missed",
+        session_date="2026-12-07",
+        checkpoint="15:40",
+        status="failed_execution",
+        errors=["Window closed"],
+    )
+    assert missed_embed["color"] == 0xEF4444
+    assert "[CRITICAL] Rebalance Window Missed" in missed_embed["title"]
+
+    stop_embed = build_execution_alert_discord_embed(
+        kind="stop_sync_errors",
+        session_date="2026-12-07",
+        status="stop_sync_errors",
+        errors=["NVDA stop rejected"],
+    )
+    assert stop_embed["color"] == 0xF59E0B
+    assert "[WARN] Protective Stop Sync Errors" in stop_embed["title"]
+
+    sw_embed = build_execution_alert_discord_embed(
+        kind="software_stop_error",
+        session_date="2026-12-07",
+        status="software_stop_error",
+        failed_count=1,
+        errors=["MINI sell timed out"],
+    )
+    assert sw_embed["color"] == 0xEF4444
+    assert "[ALERT] Software Stop Execution Failed" in sw_embed["title"]
+
+    ks_embed = build_execution_alert_discord_embed(
+        kind="kill_switch",
+        session_date="2026-12-07",
+        status="paused_kill_switch",
+        details="Drawdown -14.5% breached",
+    )
+    assert ks_embed["color"] == 0xEF4444
+    assert "[CRITICAL] Kill-Switch" in ks_embed["title"]
+
+    # Positive daily P&L still turns RED with [ALERT] when execution_health reports failures/overdue
+    alert_close = build_daily_summary_discord_embed(
+        {
+            "session_date_et": "2026-12-07",
+            "equity": 103_000.0,
+            "daily_return_pct": 1.75,
+            "cumulative_return_pct": 3.0,
+            "todays_failed_orders": [
+                {
+                    "symbol": "MDT",
+                    "side": "sell",
+                    "status": "error",
+                    "error_message": "40310000 held_for_orders",
+                }
+            ],
+            "execution_health": {
+                "todays_failed_count": 1,
+                "failed_orders_48h_count": 1,
+                "daemon_errors_24h": 1,
+                "monthly_rebalance_overdue": True,
+                "rebalance_overdue_reason": "Monthly rebalance due 2026-12-01 incomplete",
+                "latest_rebalance_status": "failed_execution",
+            },
+        }
+    )
+    assert alert_close["color"] == 0xEF4444
+    assert alert_close["title"] == "[ALERT] AGY Daily Close Summary (2026-12-07)"
+    health_field = next(f for f in alert_close["fields"] if f["name"] == "Execution & System Health")
+    assert "Rebalance OVERDUE" in health_field["value"]
+    assert "40310000" in health_field["value"]

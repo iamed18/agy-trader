@@ -1621,3 +1621,183 @@ def test_low_9_backfill_refreshes_etf_holdings(
     db = StateDB(data_dir / "state.db")
     assert db.get_etf_holdings_meta("TLT")["is_non_equity_etf"] is True  # type: ignore[index]
     assert db.get_etf_holdings("XLC") == {"AAPL": 0.10}
+
+
+def test_blocking_stop_release_respects_blackout_period_before_and_after_cancel(
+    tmp_path: Path,
+) -> None:
+    """BLACKOUT_PERIOD rail: frozen symbols never have resting stops canceled during execute_verdicts."""
+    db = StateDB(tmp_path / "state.db")
+    clock = _FakeClock()
+    env_p = tmp_path / ".env"
+    env_p.write_text('BLACKOUT_PERIOD="ACME"\n', encoding="utf-8")
+
+    tc = _FakeTradingClient()
+    tc.positions = [
+        _FakePosition("ACME", "10", "100.00", "105.00", "50.00", side="long"),
+        _FakePosition("AAPL", "10", "200.00", "205.00", "50.00", side="long"),
+    ]
+    acme_stop = _FakeOrder("ord-acme-stp", "cid-acme", "ACME", "sell", "stop", "10", "new", stop_price="90.00")
+    aapl_stop = _FakeOrder("ord-aapl-stp", "cid-aapl", "AAPL", "sell", "stop", "10", "new", stop_price="185.00")
+    for o in (acme_stop, aapl_stop):
+        tc.orders_by_id[o.id] = o
+        tc.orders_by_cid[o.client_order_id] = o
+
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+        env_file=env_p,
+        config_dir=REPO_CONFIG_DIR,
+    )
+
+    rep = broker.execute_verdicts(
+        [
+            RiskVerdict(
+                approved=True,
+                order=ProposedOrder(
+                    symbol="ACME",
+                    side=OrderSide.sell,
+                    qty=10.0,
+                    is_risk_reducing=True,
+                    reference_price=105.0,
+                ),
+                adjusted_qty=10.0,
+            ),
+            RiskVerdict(
+                approved=True,
+                order=ProposedOrder(
+                    symbol="AAPL",
+                    side=OrderSide.sell,
+                    qty=10.0,
+                    is_risk_reducing=True,
+                    reference_price=205.0,
+                ),
+                adjusted_qty=10.0,
+            ),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="bo-stop-release",
+    )
+
+    by_sym = {r.symbol: r for r in rep.records}
+    assert by_sym["ACME"].status == "blocked_blackout"
+    assert by_sym["AAPL"].status == "filled"
+    assert "ord-acme-stp" not in tc.canceled_ids
+    assert acme_stop.status == "new"
+    assert "ord-aapl-stp" in tc.canceled_ids
+    assert aapl_stop.status == "canceled"
+
+    # Also verify mid-cancel BLACKOUT_PERIOD activation aborts order submit cleanly!
+    env_p2 = tmp_path / ".env2"
+    env_p2.write_text('BLACKOUT_PERIOD=""\n', encoding="utf-8")
+
+    class _ActivateBlackoutDuringCancelClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            super().cancel_order_by_id(order_id)
+            env_p2.write_text('BLACKOUT_PERIOD="MSFT"\n', encoding="utf-8")
+
+    tc2 = _ActivateBlackoutDuringCancelClient()
+    tc2.positions = [_FakePosition("MSFT", "5", "400.00", "410.00", "50.00", side="long")]
+    msft_stop = _FakeOrder("ord-msft-stp", "cid-msft", "MSFT", "sell", "stop", "5", "new", stop_price="360.00")
+    tc2.orders_by_id[msft_stop.id] = msft_stop
+    tc2.orders_by_cid[msft_stop.client_order_id] = msft_stop
+
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state2.db"),
+        trading_client=tc2,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+        env_file=env_p2,
+        config_dir=REPO_CONFIG_DIR,
+    )
+    rep2 = broker2.execute_verdicts(
+        [
+            RiskVerdict(
+                approved=True,
+                order=ProposedOrder(
+                    symbol="MSFT",
+                    side=OrderSide.sell,
+                    qty=5.0,
+                    is_risk_reducing=True,
+                    reference_price=410.0,
+                ),
+                adjusted_qty=5.0,
+            ),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="bo-mid-cancel",
+    )
+    assert rep2.records[0].status == "blocked_blackout"
+    assert tc2.submitted_requests == []
+
+    # HIGH #3 & MEDIUM #7: Multi-stop loop re-checks BLACKOUT_PERIOD before each stop cancel,
+    # and mid-cancel blackout halt / freeze stops canceling stop #2 and gates Pass-2 entries!
+    env_p3 = tmp_path / ".env3"
+    env_p3.write_text('BLACKOUT_PERIOD=""\n', encoding="utf-8")
+
+    class _ActivateBlackoutBetweenMultiStopsClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            super().cancel_order_by_id(order_id)
+            if order_id == "ord-multi-1":
+                # Simulate stop #1 partially filling 2 shares while blackout activates (malformed .env halt)
+                self.orders_by_id[order_id].filled_qty = "2"
+                self.orders_by_id[order_id].filled_avg_price = "410.00"
+                env_p3.write_text('BLACKOUT_PERIOD="INVALID;TOKEN"\n', encoding="utf-8")
+
+    tc3 = _ActivateBlackoutBetweenMultiStopsClient()
+    tc3.positions = [_FakePosition("MSFT", "10", "400.00", "410.00", "100.00", side="long")]
+    stp_m1 = _FakeOrder("ord-multi-1", "cid-m1", "MSFT", "sell", "stop", "5", "new", stop_price="360.00")
+    stp_m2 = _FakeOrder("ord-multi-2", "cid-m2", "MSFT", "sell", "stop", "5", "new", stop_price="355.00")
+    for o in (stp_m1, stp_m2):
+        tc3.orders_by_id[o.id] = o
+        tc3.orders_by_cid[o.client_order_id] = o
+
+    broker3 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state3.db"),
+        trading_client=tc3,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+        env_file=env_p3,
+        config_dir=REPO_CONFIG_DIR,
+    )
+    rep3 = broker3.execute_verdicts(
+        [
+            RiskVerdict(
+                approved=True,
+                order=ProposedOrder(
+                    symbol="MSFT",
+                    side=OrderSide.sell,
+                    qty=10.0,
+                    is_risk_reducing=True,
+                    reference_price=410.0,
+                ),
+                adjusted_qty=10.0,
+            ),
+            RiskVerdict(
+                approved=True,
+                order=ProposedOrder(
+                    symbol="AAPL",
+                    side=OrderSide.buy,
+                    qty=5.0,
+                    is_risk_reducing=False,
+                    reference_price=200.0,
+                ),
+                adjusted_qty=5.0,
+            ),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="bo-multi-stop",
+    )
+    assert tc3.canceled_ids == ["ord-multi-1"]
+    assert stp_m2.status == "new"  # Stop #2 was NEVER canceled after blackout activated!
+    assert tc3.submitted_requests == []
+    assert rep3.records[0].status == "blocked_blackout"
+    assert rep3.records[1].status == "skipped_pass1_gate"

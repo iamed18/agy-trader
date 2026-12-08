@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog
 from alpaca.trading.enums import OrderSide as AlpacaOrderSide
 from alpaca.trading.enums import QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, StopOrderRequest
@@ -92,14 +93,9 @@ class _FakeTradingClient:
         self.on_poll: Any = None
         self.reject_stop_above_market: bool = False
         self.reject_oversell: bool = False
+        self.enforce_alpaca_order_locks: bool = False
 
-    def get_account(self) -> _FakeAccount:
-        return self.account
-
-    def get_all_positions(self) -> list[_FakePosition]:
-        return list(self.positions)
-
-    def get_orders(self, filter: Any = None) -> list[_FakeOrder]:
+    def _open_orders_list(self) -> list[_FakeOrder]:
         open_statuses = {
             "new",
             "accepted",
@@ -111,6 +107,41 @@ class _FakeTradingClient:
             "stopped",
         }
         return [o for o in self.orders_by_id.values() if o.status in open_statuses]
+
+    def get_account(self) -> _FakeAccount:
+        return self.account
+
+    def get_all_positions(self) -> list[_FakePosition]:
+        if not self.enforce_alpaca_order_locks:
+            return list(self.positions)
+        open_orders = self._open_orders_list()
+        out: list[_FakePosition] = []
+        for pos in self.positions:
+            raw_qty = float(pos.qty)
+            is_short = pos.side == "short" or raw_qty < 0.0
+            abs_qty = abs(raw_qty)
+            exit_side = "buy" if is_short else "sell"
+            held = sum(
+                max(0.0, float(o.qty) - float(o.filled_qty))
+                for o in open_orders
+                if o.symbol == pos.symbol and o.side == exit_side
+            )
+            avail = max(0.0, round(abs_qty - held, 6))
+            out.append(
+                _FakePosition(
+                    symbol=pos.symbol,
+                    qty=pos.qty,
+                    avg_entry_price=pos.avg_entry_price,
+                    current_price=pos.current_price,
+                    unrealized_pl=pos.unrealized_pl,
+                    side=pos.side,
+                    qty_available=str(avail) if not is_short else str(-avail),
+                )
+            )
+        return out
+
+    def get_orders(self, filter: Any = None) -> list[_FakeOrder]:
+        return self._open_orders_list()
 
     def get_order_by_client_id(self, client_id: str) -> _FakeOrder:
         if client_id not in self.orders_by_cid:
@@ -139,6 +170,60 @@ class _FakeTradingClient:
                     side_u = getattr(order_data.side, "value", str(order_data.side)).lower()
                     if side_u == "sell" and spx >= mkt:
                         raise RuntimeError(f"stop_price {spx} >= market {mkt}")
+        if self.enforce_alpaca_order_locks and not isinstance(order_data, StopOrderRequest):
+            sym_u = str(order_data.symbol).upper()
+            side_u = getattr(order_data.side, "value", str(order_data.side)).lower()
+            req_qty = float(order_data.qty) if order_data.qty is not None else 0.0
+            open_for_sym = [o for o in self._open_orders_list() if o.symbol == sym_u]
+
+            # 1. Opposite-side open stop order -> Alpaca 40310000 potential wash trade
+            opp_stops = [
+                o
+                for o in open_for_sym
+                if o.order_type in {"stop", "stop_limit"} and o.side != side_u
+            ]
+            if opp_stops:
+                raise RuntimeError(
+                    json.dumps(
+                        {
+                            "code": 40310000,
+                            "message": "potential wash trade detected. use complex orders",
+                            "related_orders": [o.id for o in opp_stops],
+                            "symbol": sym_u,
+                        }
+                    )
+                )
+
+            # 2. Same-side held_for_orders lock on existing position -> Alpaca 40310000
+            pos_obj = next((p for p in self.positions if p.symbol == sym_u), None)
+            if pos_obj is not None:
+                raw_qty = float(pos_obj.qty)
+                is_short = pos_obj.side == "short" or raw_qty < 0.0
+                abs_qty = abs(raw_qty)
+                is_closing = (side_u == "sell" and not is_short) or (side_u == "buy" and is_short)
+                if is_closing:
+                    same_side_open = [o for o in open_for_sym if o.side == side_u]
+                    held = sum(
+                        max(0.0, float(o.qty) - float(o.filled_qty)) for o in same_side_open
+                    )
+                    avail = max(0.0, abs_qty - held)
+                    if req_qty > avail + 1e-6:
+                        raise RuntimeError(
+                            json.dumps(
+                                {
+                                    "available": str(avail),
+                                    "code": 40310000,
+                                    "existing_qty": str(abs_qty),
+                                    "held_for_orders": str(held),
+                                    "message": (
+                                        f"insufficient qty available for order "
+                                        f"(requested: {req_qty:g}, available: {avail:g})"
+                                    ),
+                                    "related_orders": [o.id for o in same_side_open],
+                                    "symbol": sym_u,
+                                }
+                            )
+                        )
         if self.reject_oversell:
             side_u = getattr(order_data.side, "value", str(order_data.side)).lower()
             if side_u == "sell":
@@ -1776,3 +1861,1213 @@ def test_cross_tick_idempotency_and_sub_dollar_partial_skip(tmp_path: Path) -> N
     )
     assert len(res_full.triggered) == 1
     assert res_full.triggered[0].qty == pytest.approx(0.005)
+
+
+# ---------------------------------------------------------------------------
+# GTC Stop Lock Release (Alpaca 40310000 held_for_orders & wash-trade) Tests
+# ---------------------------------------------------------------------------
+
+
+def test_execute_verdicts_releases_gtc_stop_locking_pass1_exit_and_trim(tmp_path: Path) -> None:
+    """Alpaca 40310000 regression: Pass-1 full exit & partial trim cancel locking GTC stops first."""
+    db = StateDB(tmp_path / "state.db")
+    tc = _FakeTradingClient()
+    tc.enforce_alpaca_order_locks = True
+    clock = _FakeClock()
+
+    # Exact Dec 4 / Dec 7 scenario:
+    # - MDT: 28 shares fully locked by resting 28-share GTC stop -> Pass-1 full exit (SELL 28)
+    # - AAPL: 22 shares fully locked by resting 22-share GTC stop -> Pass-1 partial trim (SELL 5)
+    # - AMGN: Pass-2 fresh entry (BUY 10) -> must NOT be gated once Pass-1 succeeds!
+    tc.positions = [
+        _FakePosition("MDT", "28", "80.00", "85.00", "140.00", side="long"),
+        _FakePosition("AAPL", "22", "250.00", "290.00", "880.00", side="long"),
+    ]
+    mdt_stop = _FakeOrder("ord-mdt-stp", "cid-mdt-stp", "MDT", "sell", "stop", "28", "new", stop_price="77.81")
+    aapl_stop = _FakeOrder("ord-aapl-stp", "cid-aapl-stp", "AAPL", "sell", "stop", "22", "new", stop_price="270.99")
+    for o in (mdt_stop, aapl_stop):
+        tc.orders_by_id[o.id] = o
+        tc.orders_by_cid[o.client_order_id] = o
+
+    db.replace_live_positions(
+        [
+            {
+                "symbol": "MDT",
+                "qty": 28.0,
+                "avg_entry_price": 80.0,
+                "market_price": 85.0,
+                "unrealized_pnl": 140.0,
+                "stop_order_id": "ord-mdt-stp",
+                "stop_price": 77.81,
+            },
+            {
+                "symbol": "AAPL",
+                "qty": 22.0,
+                "avg_entry_price": 250.0,
+                "market_price": 290.0,
+                "unrealized_pnl": 880.0,
+                "stop_order_id": "ord-aapl-stp",
+                "stop_price": 270.99,
+            },
+        ]
+    )
+
+    def _fill_and_update_positions(order: _FakeOrder, req: Any) -> None:
+        if isinstance(req, StopOrderRequest):
+            return
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = order.limit_price or "100.00"
+        qty_f = float(order.qty)
+        if order.symbol == "MDT" and order.side == "sell":
+            tc.positions = [p for p in tc.positions if p.symbol != "MDT"]
+        elif order.symbol == "AAPL" and order.side == "sell":
+            for p in tc.positions:
+                if p.symbol == "AAPL":
+                    p.qty = str(float(p.qty) - qty_f)
+        elif order.symbol == "AMGN" and order.side == "buy":
+            tc.positions.append(
+                _FakePosition("AMGN", str(qty_f), "300.00", "300.00", "0.00", side="long")
+            )
+
+    tc.on_submit = _fill_and_update_positions
+
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+
+    verdicts = [
+        _verdict("MDT", OrderSide.sell, 28.0, 85.0, is_risk_reducing=True),
+        _verdict("AAPL", OrderSide.sell, 5.0, 290.0, is_risk_reducing=True),
+        _verdict("AMGN", OrderSide.buy, 10.0, 300.0, is_risk_reducing=False, stop_loss_price=260.0),
+    ]
+    report = broker.execute_verdicts(
+        verdicts, session_date="2026-12-07", checkpoint="1540", run_id="rebal-dec7"
+    )
+
+    assert report.errors == []
+    assert [r.symbol for r in report.records] == ["MDT", "AAPL", "AMGN"]
+    assert all(r.status == "filled" for r in report.records)
+    assert set(tc.canceled_ids) == {"ord-mdt-stp", "ord-aapl-stp"}
+
+    # Post-execution stop sync re-attaches resized 17-share stop on AAPL (preserving 270.99)
+    # and new 10-share stop on AMGN, with zero stops on exited MDT.
+    sync_res = broker.sync_protective_stops(
+        {"AAPL": 270.99, "AMGN": 260.0},
+        session_date="2026-12-07",
+        run_id="rebal-dec7",
+    )
+    assert sync_res.errors == []
+    assert set(sync_res.submitted_stops) == {"AAPL", "AMGN"}
+    stop_reqs = {r.symbol: r for r in tc.submitted_requests if isinstance(r, StopOrderRequest)}
+    assert stop_reqs["AAPL"].qty == pytest.approx(17.0)
+    assert stop_reqs["AAPL"].stop_price == pytest.approx(270.99)
+    assert stop_reqs["AMGN"].qty == pytest.approx(10.0)
+    assert "MDT" not in stop_reqs
+
+
+def test_execute_verdicts_hybrid_fractional_trim_unlock_threshold(tmp_path: Path) -> None:
+    """Hybrid 5.75 long + 5.0 GTC stop: 0.50 trim keeps stop; 2.0 trim cancels stop first."""
+    db = StateDB(tmp_path / "state.db")
+    tc = _FakeTradingClient()
+    tc.enforce_alpaca_order_locks = True
+    clock = _FakeClock()
+
+    tc.positions = [_FakePosition("NVDA", "5.75", "100.00", "110.00", "57.50", side="long")]
+    gtc = _FakeOrder("ord-nvda-5", "cid-nvda-5", "NVDA", "sell", "stop", "5", "new", stop_price="95.00")
+    tc.orders_by_id[gtc.id] = gtc
+    tc.orders_by_cid[gtc.client_order_id] = gtc
+
+    def _fill(order: _FakeOrder, req: Any) -> None:
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = order.limit_price or "110.00"
+        tc.positions[0].qty = str(round(float(tc.positions[0].qty) - float(order.qty), 6))
+
+    tc.on_submit = _fill
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+
+    # 1) Trim 0.50 <= 0.75 unlocked fractional remainder -> stop stays resting untouched!
+    rep1 = broker.execute_verdicts(
+        [_verdict("NVDA", OrderSide.sell, 0.50, 110.0, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="trim-small",
+    )
+    assert rep1.errors == []
+    assert rep1.records[0].status == "filled"
+    assert tc.canceled_ids == []
+    assert gtc.status == "new"
+
+    # 2) Trim 2.0 > 0.25 remaining unlocked qty -> cancels 5.0 GTC stop before selling!
+    rep2 = broker.execute_verdicts(
+        [_verdict("NVDA", OrderSide.sell, 2.0, 110.0, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1545",
+        run_id="trim-large",
+    )
+    assert rep2.errors == []
+    assert rep2.records[0].status == "filled"
+    assert tc.canceled_ids == ["ord-nvda-5"]
+    assert gtc.status == "canceled"
+
+
+def test_execute_verdicts_releases_opposite_side_stop_on_add_and_short_cover(
+    tmp_path: Path,
+) -> None:
+    """Releases opposite-side stops (wash-trade 40310000) on adds and same-side stops on short cover."""
+    db = StateDB(tmp_path / "state.db")
+    tc = _FakeTradingClient()
+    tc.enforce_alpaca_order_locks = True
+    clock = _FakeClock()
+
+    # - AAPL long +10 with resting SELL STOP 10 -> Pass-2 BUY +5 add (opposite-side wash-trade block!)
+    # - TSLA short -8 with resting BUY STOP 8 -> Pass-1 BUY 8 cover (same-side held_for_orders block!)
+    # - NVDA short -6 with resting BUY STOP 6 -> Pass-2 SELL 2 add (opposite-side wash-trade block!)
+    tc.positions = [
+        _FakePosition("AAPL", "10", "200.00", "210.00", "100.00", side="long"),
+        _FakePosition("TSLA", "8", "250.00", "240.00", "80.00", side="short"),
+        _FakePosition("NVDA", "6", "120.00", "115.00", "30.00", side="short"),
+    ]
+    aapl_stp = _FakeOrder("ord-aapl-stp", "cid-a", "AAPL", "sell", "stop", "10", "new", stop_price="185.00")
+    tsla_stp = _FakeOrder("ord-tsla-stp", "cid-t", "TSLA", "buy", "stop", "8", "new", stop_price="275.00")
+    nvda_stp = _FakeOrder("ord-nvda-stp", "cid-n", "NVDA", "buy", "stop", "6", "new", stop_price="135.00")
+    for o in (aapl_stp, tsla_stp, nvda_stp):
+        tc.orders_by_id[o.id] = o
+        tc.orders_by_cid[o.client_order_id] = o
+
+    def _fill(order: _FakeOrder, req: Any) -> None:
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = order.limit_price or "100.00"
+
+    tc.on_submit = _fill
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+
+    rep = broker.execute_verdicts(
+        [
+            _verdict("TSLA", OrderSide.buy, 8.0, 240.0, is_risk_reducing=True),
+            _verdict("AAPL", OrderSide.buy, 5.0, 210.0, is_risk_reducing=False),
+            _verdict("NVDA", OrderSide.sell, 2.0, 115.0, is_risk_reducing=False),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="add-cover-run",
+    )
+
+    assert rep.errors == []
+    assert all(r.status == "filled" for r in rep.records)
+    assert set(tc.canceled_ids) == {"ord-tsla-stp", "ord-aapl-stp", "ord-nvda-stp"}
+
+
+def test_execute_verdicts_blocking_stop_async_cancel_and_timeout_safety(tmp_path: Path) -> None:
+    """Polls async pending_cancel before submit; aborts cleanly & gates Pass-2 if cancel sticks."""
+    db = StateDB(tmp_path / "state.db")
+    clock = _FakeClock()
+
+    class _AsyncAndStickyStopClient(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enforce_alpaca_order_locks = True
+            self.poll_counts: dict[str, int] = {}
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            self.orders_by_id[order_id].status = "pending_cancel"
+
+        def get_order_by_id(self, order_id: str) -> _FakeOrder:
+            order = super().get_order_by_id(order_id)
+            self.poll_counts[order_id] = self.poll_counts.get(order_id, 0) + 1
+            if order_id == "ord-async-ok" and self.poll_counts[order_id] >= 2:
+                order.status = "canceled"
+            return order
+
+    # 1) Async cancel finishes on 2nd poll -> sell succeeds without 40310000!
+    tc = _AsyncAndStickyStopClient()
+    tc.positions = [_FakePosition("MDT", "10", "80.00", "85.00", "50.00", side="long")]
+    ok_stop = _FakeOrder("ord-async-ok", "cid-ok", "MDT", "sell", "stop", "10", "new", stop_price="75.00")
+    tc.orders_by_id[ok_stop.id] = ok_stop
+    tc.orders_by_cid[ok_stop.client_order_id] = ok_stop
+
+    def _fill(order: _FakeOrder, req: Any) -> None:
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = "85.00"
+
+    tc.on_submit = _fill
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        poll_interval_seconds=2.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_ok = broker.execute_verdicts(
+        [_verdict("MDT", OrderSide.sell, 10.0, 85.0, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="async-ok",
+    )
+    assert rep_ok.errors == []
+    assert rep_ok.records[0].status == "filled"
+    assert tc.poll_counts["ord-async-ok"] >= 2
+
+    # 2) Sticky pending_cancel times out -> Pass-1 aborts with zero submit, Pass-2 gated!
+    tc2 = _AsyncAndStickyStopClient()
+    tc2.positions = [_FakePosition("MPC", "7", "200.00", "210.00", "70.00", side="long")]
+    stuck_stop = _FakeOrder("ord-stuck", "cid-stuck", "MPC", "sell", "stop", "7", "new", stop_price="190.00")
+    tc2.orders_by_id[stuck_stop.id] = stuck_stop
+    tc2.orders_by_cid[stuck_stop.client_order_id] = stuck_stop
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state2.db"),
+        trading_client=tc2,
+        poll_interval_seconds=2.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_stuck = broker2.execute_verdicts(
+        [
+            _verdict("MPC", OrderSide.sell, 7.0, 210.0, is_risk_reducing=True),
+            _verdict("AMGN", OrderSide.buy, 5.0, 300.0, is_risk_reducing=False),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="stuck-cancel",
+    )
+    assert tc2.submitted_requests == []
+    assert rep_stuck.records[0].status == "error"
+    assert "blocking stop ord-stuck" in (rep_stuck.records[0].error or "")
+    assert rep_stuck.records[1].status == "skipped_pass1_gate"
+
+
+def test_execute_verdicts_mid_cancel_stop_fill_prevents_double_sell_and_knife_catch(
+    tmp_path: Path,
+) -> None:
+    """Mid-cancel stop fill race: never double-sell into a short, and abort Pass-2 adds."""
+    clock = _FakeClock()
+
+    # Scenario A: Full stop fill during cancel of Pass-1 exit -> zero duplicate sell!
+    class _FullStopFillOnCancelClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            order = self.orders_by_id[order_id]
+            order.status = "filled"
+            order.filled_qty = order.qty
+            order.filled_avg_price = "77.80"
+            self.positions = [p for p in self.positions if p.symbol != order.symbol]
+
+    tc_full = _FullStopFillOnCancelClient()
+    tc_full.enforce_alpaca_order_locks = True
+    tc_full.positions = [_FakePosition("MDT", "28", "80.00", "77.85", "-60.20", side="long")]
+    stp_full = _FakeOrder("ord-mdt-fill", "cid-mf", "MDT", "sell", "stop", "28", "new", stop_price="77.81")
+    tc_full.orders_by_id[stp_full.id] = stp_full
+    tc_full.orders_by_cid[stp_full.client_order_id] = stp_full
+
+    def _fill_pass2(order: _FakeOrder, req: Any) -> None:
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = "300.00"
+
+    tc_full.on_submit = _fill_pass2
+    broker_full = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state_full.db"),
+        trading_client=tc_full,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_full = broker_full.execute_verdicts(
+        [
+            _verdict("MDT", OrderSide.sell, 28.0, 77.85, is_risk_reducing=True),
+            _verdict("AMGN", OrderSide.buy, 5.0, 300.0, is_risk_reducing=False),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="race-full",
+    )
+    assert rep_full.errors == []
+    assert rep_full.records[0].status == "filled"
+    assert rep_full.records[0].order_type == "stop"
+    assert rep_full.records[0].filled_qty == pytest.approx(28.0)
+    # Only AMGN Pass-2 submitted; ZERO duplicate MDT sell submitted!
+    assert [r.symbol for r in tc_full.submitted_requests] == ["AMGN"]
+
+    # Scenario B: Partial stop fill (10 of 28) during cancel -> sells ONLY remaining 18 shares!
+    class _PartialStopFillOnCancelClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            order = self.orders_by_id[order_id]
+            order.status = "canceled"
+            order.filled_qty = "10"
+            order.filled_avg_price = "77.80"
+            for p in self.positions:
+                if p.symbol == order.symbol:
+                    p.qty = "18"
+
+    tc_part = _PartialStopFillOnCancelClient()
+    tc_part.enforce_alpaca_order_locks = True
+    tc_part.positions = [_FakePosition("MDT", "28", "80.00", "77.85", "-60.20", side="long")]
+    stp_part = _FakeOrder("ord-mdt-part", "cid-mp", "MDT", "sell", "stop", "28", "new", stop_price="77.81")
+    tc_part.orders_by_id[stp_part.id] = stp_part
+    tc_part.orders_by_cid[stp_part.client_order_id] = stp_part
+
+    def _fill_rem(order: _FakeOrder, req: Any) -> None:
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = "77.90"
+
+    tc_part.on_submit = _fill_rem
+    broker_part = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state_part.db"),
+        trading_client=tc_part,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_part = broker_part.execute_verdicts(
+        [_verdict("MDT", OrderSide.sell, 28.0, 77.85, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="race-part",
+    )
+    assert rep_part.errors == []
+    assert len(tc_part.submitted_requests) == 1
+    assert tc_part.submitted_requests[0].qty == pytest.approx(18.0)
+    assert rep_part.records[0].requested_qty == pytest.approx(28.0)
+    assert rep_part.records[0].filled_qty == pytest.approx(28.0)
+
+    # Scenario C: Opposite-side stop fills while releasing for a Pass-2 BUY add -> abort entry!
+    tc_opp = _FullStopFillOnCancelClient()
+    tc_opp.enforce_alpaca_order_locks = True
+    tc_opp.positions = [_FakePosition("AAPL", "10", "200.00", "185.00", "-150.00", side="long")]
+    stp_opp = _FakeOrder("ord-aapl-opp", "cid-ao", "AAPL", "sell", "stop", "10", "new", stop_price="185.00")
+    tc_opp.orders_by_id[stp_opp.id] = stp_opp
+    tc_opp.orders_by_cid[stp_opp.client_order_id] = stp_opp
+    broker_opp = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state_opp.db"),
+        trading_client=tc_opp,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_opp = broker_opp.execute_verdicts(
+        [_verdict("AAPL", OrderSide.buy, 5.0, 185.0, is_risk_reducing=False)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="race-opp",
+    )
+    assert tc_opp.submitted_requests == []
+    assert rep_opp.records[0].status == "canceled"
+    assert "opposite-side protective stop filled" in (rep_opp.records[0].error or "")
+    # Blind replay of the same Pass-2 verdict must NOT submit a buy now that the stop is gone
+    rep_opp_replay = broker_opp.execute_verdicts(
+        [_verdict("AAPL", OrderSide.buy, 5.0, 185.0, is_risk_reducing=False)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="race-opp-replay",
+    )
+    assert rep_opp_replay.records[0].adopted_existing is True
+    assert rep_opp_replay.records[0].status == "canceled"
+    assert tc_opp.submitted_requests == []
+
+
+def test_execute_verdicts_idempotent_replay_does_not_cancel_new_stops(tmp_path: Path) -> None:
+    """Crash-recovery replay adopting a filled order must NOT cancel newly synced resting stops."""
+    db = StateDB(tmp_path / "state.db")
+    tc = _FakeTradingClient()
+    tc.enforce_alpaca_order_locks = True
+    clock = _FakeClock()
+
+    cid = build_client_order_id("2026-12-07", "1540", "AAPL", OrderSide.sell, leg="p1m0")
+    filled_trim = _FakeOrder(
+        id="brk-trim-done",
+        client_order_id=cid,
+        symbol="AAPL",
+        side="sell",
+        order_type="limit",
+        qty="5",
+        status="filled",
+        filled_qty="5",
+        filled_avg_price="290.00",
+    )
+    new_stop = _FakeOrder(
+        id="ord-aapl-new-stp",
+        client_order_id="cid-new-stp",
+        symbol="AAPL",
+        side="sell",
+        order_type="stop",
+        qty="17",
+        status="new",
+        stop_price="270.99",
+    )
+    tc.positions = [_FakePosition("AAPL", "17", "250.00", "290.00", "680.00", side="long")]
+    for o in (filled_trim, new_stop):
+        tc.orders_by_id[o.id] = o
+        tc.orders_by_cid[o.client_order_id] = o
+
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep = broker.execute_verdicts(
+        [_verdict("AAPL", OrderSide.sell, 5.0, 290.0, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="replay-run",
+    )
+    assert rep.errors == []
+    assert rep.records[0].adopted_existing is True
+    assert tc.canceled_ids == []
+    assert new_stop.status == "new"
+
+
+def test_replay_after_full_mid_cancel_stop_fill_and_trim_overshoot_never_double_sells(
+    tmp_path: Path,
+) -> None:
+    """CRITICAL #1: Full mid-cancel stop fill persists cid so replay never double-sells."""
+    clock = _FakeClock()
+
+    class _FullStopFillClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            order = self.orders_by_id[order_id]
+            order.status = "filled"
+            order.filled_qty = order.qty
+            order.filled_avg_price = "77.80"
+            self.positions = [p for p in self.positions if p.symbol != order.symbol]
+
+    # 1) Full exit satisfied by stop fill -> replay submits ZERO duplicate orders!
+    db1 = StateDB(tmp_path / "state_replay_full.db")
+    tc1 = _FullStopFillClient()
+    tc1.enforce_alpaca_order_locks = True
+    tc1.positions = [_FakePosition("MDT", "28", "80.00", "77.85", "-60.20", side="long")]
+    stp1 = _FakeOrder("ord-mdt-s1", "cid-ms1", "MDT", "sell", "stop", "28", "new", stop_price="77.81")
+    tc1.orders_by_id[stp1.id] = stp1
+    tc1.orders_by_cid[stp1.client_order_id] = stp1
+
+    broker1 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db1,
+        trading_client=tc1,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    verdict_full = [_verdict("MDT", OrderSide.sell, 28.0, 77.85, is_risk_reducing=True)]
+    rep1 = broker1.execute_verdicts(
+        verdict_full, session_date="2026-12-07", checkpoint="1540", run_id="r1"
+    )
+    assert rep1.errors == []
+    assert rep1.records[0].status == "filled"
+    assert tc1.submitted_requests == []
+    stored1 = db1.get_live_order(rep1.records[0].client_order_id)
+    assert stored1 is not None
+    assert stored1["status"] == "filled"
+    assert stored1["order_type"] == "stop"
+    assert float(stored1["filled_qty"]) == pytest.approx(28.0)
+
+    # Crash/replay with identical verdict -> adopts persisted stop-fill, ZERO new sell!
+    rep1_replay = broker1.execute_verdicts(
+        verdict_full, session_date="2026-12-07", checkpoint="1540", run_id="r1-replay"
+    )
+    assert rep1_replay.errors == []
+    assert rep1_replay.records[0].adopted_existing is True
+    assert rep1_replay.records[0].status == "filled"
+    assert tc1.submitted_requests == []
+
+    # 2) Partial trim (5 of 28) where stop fills 10 shares (> trim qty) -> zero sell + replay safe!
+    class _TrimOvershootStopClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            order = self.orders_by_id[order_id]
+            order.status = "canceled"
+            order.filled_qty = "10"
+            order.filled_avg_price = "77.80"
+            for p in self.positions:
+                if p.symbol == order.symbol:
+                    p.qty = "18"
+
+    db2 = StateDB(tmp_path / "state_trim_over.db")
+    tc2 = _TrimOvershootStopClient()
+    tc2.enforce_alpaca_order_locks = True
+    tc2.positions = [_FakePosition("MDT", "28", "80.00", "77.85", "-60.20", side="long")]
+    stp2 = _FakeOrder("ord-mdt-s2", "cid-ms2", "MDT", "sell", "stop", "28", "new", stop_price="77.81")
+    tc2.orders_by_id[stp2.id] = stp2
+    tc2.orders_by_cid[stp2.client_order_id] = stp2
+
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db2,
+        trading_client=tc2,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    verdict_trim = [_verdict("MDT", OrderSide.sell, 5.0, 77.85, is_risk_reducing=True)]
+    rep2 = broker2.execute_verdicts(
+        verdict_trim, session_date="2026-12-07", checkpoint="1540", run_id="r2"
+    )
+    assert rep2.errors == []
+    assert rep2.records[0].status == "filled"
+    assert rep2.records[0].filled_qty == pytest.approx(5.0)
+    assert tc2.submitted_requests == []
+
+    rep2_replay = broker2.execute_verdicts(
+        verdict_trim, session_date="2026-12-07", checkpoint="1540", run_id="r2-replay"
+    )
+    assert rep2_replay.records[0].adopted_existing is True
+    assert tc2.submitted_requests == []
+
+
+def test_partial_stop_fill_limit_timeout_market_fallback_single_and_replay_no_oversell(
+    tmp_path: Path,
+) -> None:
+    """CRITICAL #2: Partial stop fill + limit timeout/replay market fallback never oversells."""
+    clock = _FakeClock()
+
+    # Scenario A: Single run — hold 28, stop fills 10 during cancel (18 left),
+    # 18-share limit partially fills 4 then times out -> market fallback MUST sell 14 (not 24)!
+    class _PartialStopThenPartialLimitClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            order = self.orders_by_id[order_id]
+            if order.order_type == "stop":
+                order.status = "canceled"
+                order.filled_qty = "10"
+                order.filled_avg_price = "77.80"
+                for p in self.positions:
+                    if p.symbol == order.symbol:
+                        p.qty = "18"
+            else:
+                order.status = "canceled"
+
+    tc1 = _PartialStopThenPartialLimitClient()
+    tc1.enforce_alpaca_order_locks = True
+    tc1.positions = [_FakePosition("MDT", "28", "80.00", "77.85", "-60.20", side="long")]
+    stp1 = _FakeOrder("ord-mdt-p1", "cid-mp1", "MDT", "sell", "stop", "28", "new", stop_price="77.81")
+    tc1.orders_by_id[stp1.id] = stp1
+    tc1.orders_by_cid[stp1.client_order_id] = stp1
+
+    def _on_submit_partial(order: _FakeOrder, req: Any) -> None:
+        if isinstance(req, LimitOrderRequest):
+            order.status = "partially_filled"
+            order.filled_qty = "4"
+            order.filled_avg_price = "77.90"
+        elif isinstance(req, MarketOrderRequest):
+            order.status = "filled"
+            order.filled_qty = order.qty
+            order.filled_avg_price = "77.85"
+
+    tc1.on_submit = _on_submit_partial
+    broker1 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state_fb1.db"),
+        trading_client=tc1,
+        limit_timeout_seconds=4.0,
+        poll_interval_seconds=2.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep1 = broker1.execute_verdicts(
+        [_verdict("MDT", OrderSide.sell, 28.0, 77.85, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="fb-single",
+    )
+    assert rep1.errors == []
+    assert len(tc1.submitted_requests) == 2
+    assert isinstance(tc1.submitted_requests[0], LimitOrderRequest)
+    assert tc1.submitted_requests[0].qty == pytest.approx(18.0)
+    assert isinstance(tc1.submitted_requests[1], MarketOrderRequest)
+    assert tc1.submitted_requests[1].qty == pytest.approx(14.0)
+    assert rep1.records[0].requested_qty == pytest.approx(28.0)
+    assert rep1.records[0].filled_qty == pytest.approx(28.0)
+
+    # Scenario B: Crash/replay adoption while reduced 18-share limit order is open (4 filled)
+    # -> adopted market fallback MUST sell 14 (18 - 4), NEVER 24 (28 - 4)!
+    db2 = StateDB(tmp_path / "state_fb2.db")
+    tc2 = _FakeTradingClient()
+    tc2.enforce_alpaca_order_locks = True
+    cid = build_client_order_id("2026-12-07", "1540", "MDT", OrderSide.sell, leg="p1m0")
+    tc2.positions = [_FakePosition("MDT", "14", "80.00", "77.85", "-30.10", side="long")]
+    open_reduced_limit = _FakeOrder(
+        id="brk-reduced-18",
+        client_order_id=cid,
+        symbol="MDT",
+        side="sell",
+        order_type="limit",
+        qty="18",
+        status="partially_filled",
+        filled_qty="4",
+        filled_avg_price="77.90",
+        limit_price="77.73",
+    )
+    tc2.orders_by_id[open_reduced_limit.id] = open_reduced_limit
+    tc2.orders_by_cid[cid] = open_reduced_limit
+
+    def _fill_mkt(order: _FakeOrder, req: Any) -> None:
+        if isinstance(req, MarketOrderRequest):
+            order.status = "filled"
+            order.filled_qty = order.qty
+            order.filled_avg_price = "77.85"
+
+    tc2.on_submit = _fill_mkt
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db2,
+        trading_client=tc2,
+        limit_timeout_seconds=4.0,
+        poll_interval_seconds=2.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep2 = broker2.execute_verdicts(
+        [
+            _verdict("MDT", OrderSide.sell, 28.0, 77.85, is_risk_reducing=True),
+            _verdict("AMGN", OrderSide.buy, 5.0, 300.0, is_risk_reducing=False),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="fb-replay",
+    )
+    assert rep2.errors == []
+    mdt_mkt_reqs = [
+        r
+        for r in tc2.submitted_requests
+        if isinstance(r, MarketOrderRequest) and r.symbol == "MDT"
+    ]
+    assert len(mdt_mkt_reqs) == 1
+    assert mdt_mkt_reqs[0].qty == pytest.approx(14.0)
+    assert rep2.records[0].requested_qty == pytest.approx(18.0)
+    assert rep2.records[0].filled_qty == pytest.approx(18.0)
+    assert rep2.records[0].status == "filled"
+    # Pass-2 AMGN is NOT falsely gated by requested_qty mismatch!
+    assert rep2.records[1].symbol == "AMGN"
+    assert rep2.records[1].status == "filled"
+
+
+def test_cancel_and_confirm_polls_preexisting_pending_cancel_and_422_race(tmp_path: Path) -> None:
+    """HIGH #4: Already pending_cancel (or 422 race) polls to terminal canceled instead of failing."""
+    clock = _FakeClock()
+
+    class _PendingCancel422Client(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enforce_alpaca_order_locks = True
+            self.poll_counts: dict[str, int] = {}
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            order = self.orders_by_id[order_id]
+            if order.status == "pending_cancel":
+                raise RuntimeError("422 order is already pending_cancel")
+            # Simulate concurrent race: transitions to pending_cancel and throws HTTP 422
+            order.status = "pending_cancel"
+            raise RuntimeError("422 order is not cancelable (pending_cancel)")
+
+        def get_order_by_id(self, order_id: str) -> _FakeOrder:
+            order = super().get_order_by_id(order_id)
+            self.poll_counts[order_id] = self.poll_counts.get(order_id, 0) + 1
+            if order.status == "pending_cancel" and self.poll_counts[order_id] >= 3:
+                order.status = "canceled"
+            return order
+
+    def _fill(order: _FakeOrder, req: Any) -> None:
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = "85.00"
+
+    # Case 1: Stop was ALREADY pending_cancel before retry -> must poll without re-calling cancel!
+    tc1 = _PendingCancel422Client()
+    tc1.on_submit = _fill
+    tc1.positions = [_FakePosition("MDT", "10", "80.00", "85.00", "50.00", side="long")]
+    stp1 = _FakeOrder("ord-pc-1", "cid-pc1", "MDT", "sell", "stop", "10", "pending_cancel", stop_price="75.00")
+    tc1.orders_by_id[stp1.id] = stp1
+    tc1.orders_by_cid[stp1.client_order_id] = stp1
+
+    broker1 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state_pc1.db"),
+        trading_client=tc1,
+        poll_interval_seconds=1.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep1 = broker1.execute_verdicts(
+        [_verdict("MDT", OrderSide.sell, 10.0, 85.0, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="pc-retry",
+    )
+    assert rep1.errors == []
+    assert rep1.records[0].status == "filled"
+    assert tc1.canceled_ids == []  # Never called cancel_order_by_id on already pending_cancel!
+
+    # Case 2: Concurrent HTTP 422 race -> cancel throws while status becomes pending_cancel -> polls!
+    tc2 = _PendingCancel422Client()
+    tc2.on_submit = _fill
+    tc2.positions = [_FakePosition("MPC", "7", "200.00", "210.00", "70.00", side="long")]
+    stp2 = _FakeOrder("ord-pc-2", "cid-pc2", "MPC", "sell", "stop", "7", "new", stop_price="190.00")
+    tc2.orders_by_id[stp2.id] = stp2
+    tc2.orders_by_cid[stp2.client_order_id] = stp2
+
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        StateDB(tmp_path / "state_pc2.db"),
+        trading_client=tc2,
+        poll_interval_seconds=1.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep2 = broker2.execute_verdicts(
+        [_verdict("MPC", OrderSide.sell, 7.0, 210.0, is_risk_reducing=True)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="pc-422-race",
+    )
+    assert rep2.errors == []
+    assert rep2.records[0].status == "filled"
+    assert tc2.canceled_ids == ["ord-pc-2"]
+
+
+def test_broker_persists_error_message_and_logs_failures(tmp_path: Path) -> None:
+    """Verify AlpacaBroker persists error_message (including skipped_pass1_gate), retries gated buys, and logs ERRORs."""
+    clock = _FakeClock()
+    db = StateDB(tmp_path / "state_err.db")
+    tc = _FakeTradingClient()
+    tc.positions = [_FakePosition("MDT", "10", "80.00", "85.00", "50.00", side="long")]
+
+    fail_sell = True
+
+    def _on_submit(order: _FakeOrder, req: Any) -> None:
+        if order.symbol == "MDT" and fail_sell:
+            raise RuntimeError("40310000 insufficient qty available for order")
+        order.status = "filled"
+        order.filled_qty = order.qty
+        order.filled_avg_price = "85.00" if order.symbol == "MDT" else "150.00"
+
+    tc.on_submit = _on_submit
+    broker = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db,
+        trading_client=tc,
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        rep_fail = broker.execute_verdicts(
+            [
+                _verdict("MDT", OrderSide.sell, 10.0, 85.0, is_risk_reducing=True),
+                _verdict("AMD", OrderSide.buy, 5.0, 150.0, is_risk_reducing=False),
+            ],
+            session_date="2026-12-07",
+            checkpoint="1540",
+            run_id="err-run-1",
+        )
+
+    assert rep_fail.errors
+    by_sym = {r.symbol: r for r in rep_fail.records}
+    assert by_sym["MDT"].status == "error"
+    assert by_sym["AMD"].status == "skipped_pass1_gate"
+
+    failed_rows = {o["symbol"]: o for o in db.get_failed_live_orders(limit=20)}
+    assert "MDT" in failed_rows
+    assert "40310000" in (failed_rows["MDT"]["error_message"] or "")
+    assert "AMD" in failed_rows
+    assert "Pass-1" in (failed_rows["AMD"]["error_message"] or "")
+
+    error_events = [entry.get("event") for entry in logs if entry.get("log_level") == "error"]
+    assert "alpaca_order_execution_error" in error_events
+    assert "alpaca_order_gated_pass1_failure" in error_events
+    assert "alpaca_execution_batch_failed" in error_events
+
+    # Retrying in the same session once Pass-1 clears MUST retry the previously gated AMD buy!
+    fail_sell = False
+    rep_ok = broker.execute_verdicts(
+        [
+            _verdict("MDT", OrderSide.sell, 10.0, 85.0, is_risk_reducing=True),
+            _verdict("AMD", OrderSide.buy, 5.0, 150.0, is_risk_reducing=False),
+        ],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="err-run-2",
+    )
+    assert rep_ok.errors == []
+    assert {r.symbol: r.status for r in rep_ok.records} == {"MDT": "filled", "AMD": "filled"}
+    assert db.get_failed_live_orders(limit=20) == []
+
+    # Protective stop sync failures must also emit ERROR batch summary log
+    def _fail_stop_submit(req: Any) -> _FakeOrder:
+        raise RuntimeError("stop_submit_denied")
+
+    tc.positions = [_FakePosition("AMD", "5", "150.00", "150.00", "0.00", side="long")]
+    tc.submit_order = _fail_stop_submit  # type: ignore[method-assign, assignment]
+    with structlog.testing.capture_logs() as stop_logs:
+        sync_res = broker.sync_protective_stops(
+            {"AMD": 138.0},
+            session_date="2026-12-07",
+            run_id="err-stop-sync",
+        )
+    assert sync_res.errors
+    assert any(
+        e.get("event") == "alpaca_stop_sync_failed" and e.get("log_level") == "error"
+        for e in stop_logs
+    )
+
+
+def test_suspended_order_and_failed_market_fallback_persist_errors(tmp_path: Path) -> None:
+    """HIGH #2: suspended limit orders and rejected market fallbacks both set rec.error and DB error_message."""
+    clock = _FakeClock()
+
+    # 1) Limit order immediately suspended by broker
+    db1 = StateDB(tmp_path / "state_susp.db")
+    tc1 = _FakeTradingClient()
+
+    def _on_suspend(order: _FakeOrder, req: Any) -> None:
+        order.status = "suspended"
+        order.filled_qty = "0"
+
+    tc1.on_submit = _on_suspend
+    broker1 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db1,
+        trading_client=tc1,
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_susp = broker1.execute_verdicts(
+        [_verdict("AAPL", OrderSide.buy, 5.0, 200.0, is_risk_reducing=False)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="susp-1",
+    )
+    assert rep_susp.errors
+    assert rep_susp.records[0].status == "suspended"
+    assert rep_susp.records[0].error is not None
+    assert "suspended" in rep_susp.records[0].error
+    failed1 = db1.get_failed_live_orders(limit=10)
+    assert len(failed1) == 1
+    assert failed1[0]["status"] == "suspended"
+
+    # 2) Limit order times out & cancels -> market fallback is rejected
+    db2 = StateDB(tmp_path / "state_fb_rej.db")
+    tc2 = _FakeTradingClient()
+
+    def _on_fb_reject(order: _FakeOrder, req: Any) -> None:
+        if order.order_type == "limit":
+            order.status = "new"
+        else:
+            order.status = "rejected"
+            order.filled_qty = "0"
+
+    tc2.on_submit = _on_fb_reject
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db2,
+        trading_client=tc2,
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+    )
+    rep_fb = broker2.execute_verdicts(
+        [_verdict("MSFT", OrderSide.buy, 4.0, 400.0, is_risk_reducing=False)],
+        session_date="2026-12-07",
+        checkpoint="1540",
+        run_id="fb-rej-1",
+    )
+    assert rep_fb.errors
+    assert rep_fb.records[0].fallback_to_market is True
+    assert rep_fb.records[0].status == "rejected"
+    assert rep_fb.records[0].error is not None
+    failed2 = db2.get_failed_live_orders(limit=10)
+    assert len(failed2) == 1
+    assert failed2[0]["client_order_id"].endswith(":p2k0")
+    assert "rejected" in (failed2[0]["error_message"] or "")
+
+
+def test_emergency_flatten_off_hours_modes_and_complete_failure_logging(tmp_path: Path) -> None:
+    """Verify off-hours emergency_flatten warning + --extended-hours split and failure logging in flatten/software-stop/stop-sync/reconcile."""
+    from zoneinfo import ZoneInfo
+
+    ny_tz = ZoneInfo("America/New_York")
+    off_hours_dt = datetime(2026, 12, 8, 1, 30, tzinfo=ny_tz).astimezone(UTC)
+
+    # 1) Default emergency_flatten outside RTH queues DAY market orders and sets queued_for_rth_open=True + warning
+    db1 = StateDB(tmp_path / "state_flat_off.db")
+    tc1 = _FakeTradingClient()
+    tc1.positions = [_FakePosition("AAPL", "10.35", "200.00", "210.00", "103.50", side="long")]
+    broker1 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db1,
+        trading_client=tc1,
+        quote_client=_FakeQuoteClient({"AAPL": _FakeQuote(209.90, 210.10)}),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: off_hours_dt,
+    )
+    res_def = broker1.emergency_flatten(confirm=True, reason="overnight test")
+    assert res_def["ok"] is True
+    assert res_def["market_open"] is False
+    assert res_def["extended_hours"] is False
+    assert res_def["queued_for_rth_open"] is True
+    assert res_def["warnings"]
+    assert isinstance(tc1.submitted_requests[-1], MarketOrderRequest)
+
+    # 2) extended_hours=True splits 10.35 shares into 10-share extended_hours LimitOrder + 0.35-share DAY market remainder
+    db2 = StateDB(tmp_path / "state_flat_ext.db")
+    tc2 = _FakeTradingClient()
+    tc2.positions = [_FakePosition("AAPL", "10.35", "200.00", "210.00", "103.50", side="long")]
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db2,
+        trading_client=tc2,
+        quote_client=_FakeQuoteClient({"AAPL": _FakeQuote(209.90, 210.10)}),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: off_hours_dt,
+    )
+    res_ext = broker2.emergency_flatten(
+        confirm=True,
+        reason="overnight extended test",
+        extended_hours=True,
+        extended_hours_collar_bps=100.0,
+    )
+    assert res_ext["ok"] is True
+    assert res_ext["market_open"] is False
+    assert res_ext["extended_hours"] is True
+    assert res_ext["queued_for_rth_open"] is True  # fractional 0.35 queued for RTH open
+    assert len(res_ext["close_orders"]) == 2
+    lim_req = next(r for r in tc2.submitted_requests if isinstance(r, LimitOrderRequest))
+    mkt_req = next(r for r in tc2.submitted_requests if isinstance(r, MarketOrderRequest))
+    assert lim_req.qty is not None
+    assert mkt_req.qty is not None
+    assert float(lim_req.qty) == pytest.approx(10.0)
+    assert getattr(lim_req, "extended_hours", False) is True
+    assert float(mkt_req.qty) == pytest.approx(0.35)
+
+    # 3) emergency_flatten, software stop, stop sync, and reconcile failure paths persist DB error_message & log ERROR
+    db3 = StateDB(tmp_path / "state_fail_paths.db")
+    tc3 = _FakeTradingClient()
+    tc3.positions = [_FakePosition("NVDA", "0.50", "100.00", "94.00", "-3.00", side="long")]
+
+    def _reject_all(order: _FakeOrder, req: Any) -> None:
+        order.status = "rejected"
+        order.filled_qty = "0"
+
+    tc3.on_submit = _reject_all
+    broker3 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db3,
+        trading_client=tc3,
+        quote_client=_FakeQuoteClient({"NVDA": _FakeQuote(93.90, 94.10)}),
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=lambda _: None,
+        now_fn=lambda: off_hours_dt,
+    )
+    db3.replace_live_positions(
+        [
+            {
+                "symbol": "NVDA",
+                "qty": 0.50,
+                "avg_entry_price": 100.0,
+                "market_price": 94.0,
+                "unrealized_pnl": -3.0,
+                "stop_order_id": "software",
+                "stop_price": 95.0,
+                "updated_at": off_hours_dt,
+            }
+        ]
+    )
+    with structlog.testing.capture_logs() as sw_logs:
+        sw_res = broker3.evaluate_and_execute_software_stops(
+            {"NVDA": 94.0},
+            session_date="2026-12-07",
+            run_id="sw-fail-path",
+            market_open=True,
+        )
+    assert sw_res.errors
+    assert sw_res.has_open_orders is False
+    assert sw_res.triggered[0].status == "rejected"
+    assert sw_res.triggered[0].error is not None
+    assert any(e.get("event") == "alpaca_software_stop_failed" and e.get("log_level") == "error" for e in sw_logs)
+
+    with structlog.testing.capture_logs() as flat_logs:
+        flat_fail = broker3.emergency_flatten(confirm=True, reason="reject close test")
+    assert flat_fail["ok"] is False
+    assert flat_fail["errors"]
+    assert any(e.get("event") == "alpaca_emergency_flatten_order_failed" and e.get("log_level") == "error" for e in flat_logs)
+
+    # Stop sync exception persists error_message in live_orders & logs ERROR
+    def _raise_stop(req: Any) -> _FakeOrder:
+        raise RuntimeError("stop_submit_exception")
+
+    tc3.positions = [_FakePosition("AMD", "5", "150.00", "150.00", "0.00", side="long")]
+    tc3.submit_order = _raise_stop  # type: ignore[method-assign, assignment]
+    with structlog.testing.capture_logs() as stp_logs:
+        stp_res = broker3.sync_protective_stops({"AMD": 140.0}, session_date="2026-12-07", run_id="stp-err")
+    assert stp_res.errors
+    assert any(e.get("event") == "alpaca_stop_submit_failed" and e.get("log_level") == "error" for e in stp_logs)
+
+    # Open order transitioning to rejected during reconcile persists error_message & populates recon.failed_orders
+    open_cid = build_client_order_id("2026-12-07", "1540", "AMD", OrderSide.buy, leg="p2m0")
+    db3.upsert_live_order(
+        client_order_id=open_cid,
+        broker_order_id="brk-amd-open",
+        run_id="r-open",
+        symbol="AMD",
+        side="buy",
+        order_type="limit",
+        qty=5.0,
+        limit_price=150.0,
+        status="new",
+        reference_price=150.0,
+        is_risk_reducing=False,
+        submitted_at=off_hours_dt,
+        updated_at=off_hours_dt,
+    )
+    tc3.orders_by_id["brk-amd-open"] = _FakeOrder(
+        id="brk-amd-open",
+        client_order_id=open_cid,
+        symbol="AMD",
+        side="buy",
+        order_type="limit",
+        qty="5",
+        status="rejected",
+        filled_qty="0",
+    )
+    tc3.orders_by_cid[open_cid] = tc3.orders_by_id["brk-amd-open"]
+    with structlog.testing.capture_logs() as recon_logs:
+        recon_res = broker3.reconcile_with_broker(daemon_name="trader", repair_missing_stops=False)
+    assert recon_res.failed_orders
+    assert any(e.get("event") == "alpaca_reconciled_order_failed" and e.get("log_level") == "error" for e in recon_logs)
+
+    failed_cids = {row["client_order_id"] for row in db3.get_failed_live_orders(limit=20)}
+    assert sw_res.triggered[0].client_order_id in failed_cids
+    assert flat_fail["close_orders"][0]["client_order_id"] in failed_cids
+    assert open_cid in failed_cids
+    assert any(row["order_type"] == "stop" and row["status"] == "error" for row in db3.get_failed_live_orders(limit=20))
+
+
+def test_quote_sanity_fallback_short_extended_hours_and_sync_stop_rejection(
+    tmp_path: Path,
+) -> None:
+    """Verify wide/stub quotes fall back to reference_price, short extended_hours closes buy-to-cover, and synchronous stop rejection persists errors."""
+    from zoneinfo import ZoneInfo
+
+    ny_tz = ZoneInfo("America/New_York")
+    off_hours_dt = datetime(2026, 12, 8, 1, 30, tzinfo=ny_tz).astimezone(UTC)
+
+    # 1) Long position with wide stub quote (bid=0.01, ask=9999.0) falls back to reference_price ($200)
+    db1 = StateDB(tmp_path / "state_q_sanity.db")
+    tc1 = _FakeTradingClient()
+    tc1.positions = [_FakePosition("AAPL", "5", "190.00", "200.00", "50.00", side="long")]
+    broker1 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db1,
+        trading_client=tc1,
+        quote_client=_FakeQuoteClient({"AAPL": _FakeQuote(0.01, 9999.0)}),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: off_hours_dt,
+    )
+    with structlog.testing.capture_logs() as q_logs:
+        res_q = broker1.emergency_flatten(
+            confirm=True,
+            reason="wide quote sanity test",
+            extended_hours=True,
+            extended_hours_collar_bps=100.0,
+        )
+    assert res_q["ok"] is True
+    lim1 = next(r for r in tc1.submitted_requests if isinstance(r, LimitOrderRequest))
+    assert lim1.limit_price == pytest.approx(198.0)  # 200 * (1 - 0.01), NOT 0.01!
+    assert any(
+        e.get("event") == "alpaca_quote_sanity_fallback" and e.get("log_level") == "warning"
+        for e in q_logs
+    )
+
+    # 2) Short position (-8.4 shares) with extended_hours=True submits BUY LimitOrderRequest collared above ref/ask
+    db2 = StateDB(tmp_path / "state_short_ext.db")
+    tc2 = _FakeTradingClient()
+    tc2.positions = [_FakePosition("TSLA", "-8.40", "310.00", "300.00", "84.00", side="short")]
+    broker2 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db2,
+        trading_client=tc2,
+        quote_client=_FakeQuoteClient({"TSLA": _FakeQuote(299.80, 300.20)}),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: off_hours_dt,
+    )
+    res_short = broker2.emergency_flatten(
+        confirm=True,
+        reason="short extended hours close",
+        extended_hours=True,
+        extended_hours_collar_bps=100.0,
+    )
+    assert res_short["ok"] is True
+    lim2 = next(r for r in tc2.submitted_requests if isinstance(r, LimitOrderRequest))
+    mkt2 = next(r for r in tc2.submitted_requests if isinstance(r, MarketOrderRequest))
+    assert str(getattr(lim2.side, "value", lim2.side)).lower() == "buy"
+    assert float(lim2.qty or 0.0) == pytest.approx(8.0)
+    assert getattr(lim2, "extended_hours", False) is True
+    assert lim2.limit_price == pytest.approx(round(300.20 * 1.01, 2))
+    assert float(mkt2.qty or 0.0) == pytest.approx(0.4)
+
+    # 3) Synchronous stop rejection returned by submit_order records error_message + ERROR log (never active)
+    db3 = StateDB(tmp_path / "state_sync_stop_rej.db")
+    tc3 = _FakeTradingClient()
+    tc3.positions = [_FakePosition("MSFT", "5", "400.00", "405.00", "25.00", side="long")]
+
+    def _sync_reject_stop(order: _FakeOrder, req: Any) -> None:
+        order.status = "rejected"
+        order.filled_qty = "0"
+
+    tc3.on_submit = _sync_reject_stop
+    broker3 = AlpacaBroker(
+        EnvSettings(alpaca_paper=True),
+        db3,
+        trading_client=tc3,
+        sleep_fn=lambda _: None,
+        now_fn=lambda: off_hours_dt,
+    )
+    with structlog.testing.capture_logs() as rej_logs:
+        sync_res = broker3.sync_protective_stops(
+            {"MSFT": 380.0},
+            session_date="2026-12-07",
+            run_id="sync-stop-rej",
+        )
+    assert sync_res.submitted_stops == {}
+    assert sync_res.errors
+    assert any(
+        e.get("event") == "alpaca_stop_submit_failed" and e.get("log_level") == "error"
+        for e in rej_logs
+    )
+    failed_stops = [
+        o for o in db3.get_failed_live_orders(limit=10) if o["order_type"] == "stop"
+    ]
+    assert len(failed_stops) == 1
+    assert failed_stops[0]["status"] == "rejected"
+    assert "rejected" in (failed_stops[0]["error_message"] or "")
+

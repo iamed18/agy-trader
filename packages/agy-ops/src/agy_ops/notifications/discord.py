@@ -563,6 +563,101 @@ def build_morning_discord_embed(
     }
 
 
+def build_execution_alert_discord_embed(
+    *,
+    kind: str,
+    session_date: str,
+    status: str,
+    checkpoint: str | None = None,
+    proposed_count: int = 0,
+    approved_count: int = 0,
+    filled_count: int = 0,
+    failed_count: int = 0,
+    gated_count: int = 0,
+    errors: Sequence[str] = (),
+    details: str = "",
+) -> dict[str, Any]:
+    """Build a Discord embed for real-time execution, rebalance, stop-sync, or kill-switch failures."""
+    norm_kind = kind.strip().lower()
+    ckpt_str = f" @ {checkpoint} ET" if checkpoint else ""
+    color = COLOR_AMBER if norm_kind == "stop_sync_errors" else COLOR_RED
+
+    title_map = {
+        "rebalance_failed": f"[ALERT] Trade Execution Failed ({session_date}{ckpt_str})",
+        "rebalance_window_missed": f"[CRITICAL] Rebalance Window Missed Incomplete ({session_date})",
+        "execution_errors": f"[ALERT] Partial Order Execution Errors ({session_date}{ckpt_str})",
+        "stop_sync_errors": f"[WARN] Protective Stop Sync Errors ({session_date})",
+        "software_stop_error": f"[ALERT] Software Stop Execution Failed ({session_date})",
+        "kill_switch": f"[CRITICAL] Kill-Switch Auto-Paused Entries ({session_date})",
+    }
+    title = title_map.get(norm_kind, f"[ALERT] Trading Execution Alert ({session_date})")
+
+    if norm_kind == "rebalance_window_missed":
+        description = (
+            f"The `{checkpoint or '15:40'} ET` rebalance window closed without completing.\n"
+            "The system will retry automatically on the next eligible NYSE session unless resolved."
+        )
+    elif norm_kind == "kill_switch":
+        description = (
+            "Hard risk kill-switch breached. New entries have been automatically **PAUSED**.\n"
+            f"Detail: `{details or status}`"
+        )
+    elif norm_kind == "stop_sync_errors":
+        description = (
+            "Broker protective stop synchronization reported error(s). "
+            "Verify open positions and resting stops."
+        )
+    elif norm_kind == "software_stop_error":
+        description = (
+            "Daemon software stop watcher encountered execution error(s) while protecting "
+            "fractional/unprotected positions."
+        )
+    else:
+        description = (
+            f"Scheduled rebalance finished with status **`{status}`**. "
+            "Immediate investigation recommended."
+        )
+
+    counts_val = (
+        f"Proposed: `{proposed_count}` | Approved: `{approved_count}` | "
+        f"Filled/OK: `{filled_count}` | Failed: `{failed_count}` | Gated: `{gated_count}`"
+    )
+    clean_errors = [str(e).strip() for e in errors if str(e).strip()]
+    err_lines = [f"- {_truncate(e, 220)}" for e in clean_errors[:6]]
+    if len(clean_errors) > 6:
+        err_lines.append(f"- (+{len(clean_errors) - 6} more error(s))")
+    err_value = "\n".join(err_lines) if err_lines else (details.strip() or f"Status: {status}")
+
+    raw_fields: list[dict[str, Any]] = [
+        {"name": "Session / Status", "value": f"`{session_date}{ckpt_str}` · `{status}`", "inline": True},
+    ]
+    if proposed_count or approved_count or filled_count or failed_count or gated_count:
+        raw_fields.append({"name": "Order Counts", "value": counts_val, "inline": False})
+    raw_fields.append({"name": "Failure Details", "value": err_value, "inline": False})
+    raw_fields.append(
+        {
+            "name": "Next Steps",
+            "value": "Run `agy-ops readiness` and inspect `data/logs/trader.log` / dashboard.",
+            "inline": False,
+        }
+    )
+
+    norm = normalize_discord_embed(
+        title=title,
+        description=description,
+        color=color,
+        fields=raw_fields,
+        footer=DEFAULT_DISCORD_FOOTER,
+    )
+    return {
+        "title": norm["title"],
+        "description": norm["description"],
+        "color": norm["color"],
+        "fields": norm.get("fields", []),
+        "footer": str((norm.get("footer") or {}).get("text", DEFAULT_DISCORD_FOOTER)),
+    }
+
+
 def build_daily_summary_discord_embed(
     summary: Mapping[str, Any],
     *,
@@ -657,6 +752,54 @@ def build_daily_summary_discord_embed(
                 bo_val += f"\nWarnings: {'; '.join(blackout['warnings'])}"
         raw_fields.append(
             {"name": "BLACKOUT_PERIOD Compliance Rail", "value": bo_val, "inline": False}
+        )
+
+    exec_health = summary.get("execution_health") or {}
+    todays_failed = list(summary.get("todays_failed_orders") or ())
+    failed_48h = list(exec_health.get("failed_orders_48h") or ())
+    todays_failed_count = int(exec_health.get("todays_failed_count", len(todays_failed)))
+    failed_48h_count = int(exec_health.get("failed_orders_48h_count", len(failed_48h)))
+    daemon_errors_24h = int(exec_health.get("daemon_errors_24h", 0))
+    monthly_overdue = bool(exec_health.get("monthly_rebalance_overdue", False))
+    latest_rebal_status = str(exec_health.get("latest_rebalance_status") or "").lower()
+    rebal_failed = latest_rebal_status in {"failed_execution", "error", "critical"}
+    has_exec_alert = (
+        todays_failed_count > 0
+        or failed_48h_count > 0
+        or daemon_errors_24h > 0
+        or monthly_overdue
+        or rebal_failed
+    )
+    if has_exec_alert:
+        color = COLOR_RED
+        title = f"[ALERT] {title}"
+        health_lines: list[str] = []
+        if monthly_overdue:
+            health_lines.append(
+                f"- **Rebalance OVERDUE:** {exec_health.get('rebalance_overdue_reason') or 'monthly rebalance incomplete'}"
+            )
+        elif rebal_failed:
+            health_lines.append(
+                f"- **Latest Rebalance FAILED:** {exec_health.get('latest_rebalance_error') or latest_rebal_status}"
+            )
+        shown_failed = todays_failed or failed_48h
+        if todays_failed_count or failed_48h_count:
+            health_lines.append(
+                f"- **Failed Orders:** `{todays_failed_count}` today, `{failed_48h_count}` unresolved (48h)"
+            )
+            for ord_row in shown_failed[:4]:
+                err_txt = _truncate(str(ord_row.get("error_message") or ord_row.get("status") or ""), 140)
+                health_lines.append(
+                    f"  - `{ord_row.get('symbol', '?')}` {ord_row.get('side', '?')} [{ord_row.get('status', '?')}]: {err_txt}"
+                )
+        if daemon_errors_24h > 0:
+            health_lines.append(f"- **Daemon Errors (24h):** `{daemon_errors_24h}` event(s)")
+        raw_fields.append(
+            {
+                "name": "Execution & System Health",
+                "value": "\n".join(health_lines) or "Execution failure detected",
+                "inline": False,
+            }
         )
     norm = normalize_discord_embed(
         title=title,

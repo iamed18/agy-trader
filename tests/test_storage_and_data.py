@@ -1557,4 +1557,131 @@ def test_portfolio_snapshots_spmo_qmom_schema_migration_and_backfill(tmp_path: P
     assert snaps[2]["qmom_close"] == pytest.approx(60.0)
 
 
+def test_live_orders_error_message_migration_and_queries(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_orders.db"
+    now = datetime(2026, 12, 7, 20, 40, tzinfo=UTC)
+    old_ts = now - timedelta(days=5)
+
+    # Create legacy live_orders table without error_message column
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE live_orders (
+                client_order_id TEXT PRIMARY KEY,
+                broker_order_id TEXT,
+                run_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                order_type TEXT NOT NULL,
+                qty REAL NOT NULL,
+                limit_price REAL,
+                stop_price REAL,
+                status TEXT NOT NULL,
+                filled_qty REAL NOT NULL,
+                filled_avg_price REAL,
+                reference_price REAL NOT NULL,
+                realized_slippage_bps REAL,
+                is_risk_reducing INTEGER NOT NULL,
+                submitted_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO live_orders VALUES (
+                'agy:20261207:1540:MDT:S:p1m0', NULL, 'r1', 'MDT', 'sell', 'market', 10.0,
+                NULL, NULL, 'error', 0.0, NULL, 90.0, NULL, 1, ?, ?
+            )
+            """,
+            (now.isoformat(), now.isoformat()),
+        )
+
+    # Pre-migration read_only mode must succeed cleanly with error_message=None
+    ro_db = StateDB(db_path, read_only=True)
+    ro_failed = ro_db.get_failed_live_orders(since_utc=now - timedelta(hours=24), limit=20)
+    assert len(ro_failed) == 1
+    assert ro_failed[0]["error_message"] is None
+
+    # Writable StateDB idempotently adds error_message column
+    rw_db = StateDB(db_path)
+    with closing(rw_db._connect()) as conn:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(live_orders)").fetchall()}
+    assert "error_message" in cols
+
+    # Truncates error_message to 1000 chars and clears to NULL when filled
+    rw_db.upsert_live_order(
+        client_order_id="agy:20261207:1540:AMD:B:p2m0",
+        run_id="r2",
+        symbol="AMD",
+        side="buy",
+        order_type="market",
+        qty=5.0,
+        status="skipped_pass1_gate",
+        reference_price=150.0,
+        is_risk_reducing=False,
+        error_message="X" * 1200,
+        submitted_at=now,
+        updated_at=now,
+    )
+    rw_db.upsert_live_order(
+        client_order_id="agy:20261201:1540:OLD:S:p1m0",
+        run_id="r0",
+        symbol="OLD",
+        side="sell",
+        order_type="market",
+        qty=1.0,
+        status="rejected",
+        reference_price=50.0,
+        is_risk_reducing=True,
+        error_message="stale error",
+        submitted_at=old_ts,
+        updated_at=old_ts,
+    )
+
+    recent_failed = rw_db.get_failed_live_orders(since_utc=now - timedelta(hours=24), limit=20)
+    by_cid = {r["client_order_id"]: r for r in recent_failed}
+    assert "agy:20261201:1540:OLD:S:p1m0" not in by_cid
+    assert len(by_cid["agy:20261207:1540:AMD:B:p2m0"]["error_message"]) == 1000
+
+    # When retried and filled, error_message clears to NULL and drops from failed query
+    rw_db.upsert_live_order(
+        client_order_id="agy:20261207:1540:AMD:B:p2m0",
+        run_id="r2-ok",
+        symbol="AMD",
+        side="buy",
+        order_type="market",
+        qty=5.0,
+        status="filled",
+        filled_qty=5.0,
+        filled_avg_price=150.0,
+        reference_price=150.0,
+        is_risk_reducing=False,
+        error_message="stale message should clear",
+        submitted_at=now,
+        updated_at=now + timedelta(minutes=5),
+    )
+    amd_row = next(
+        o for o in rw_db.get_recent_live_orders(limit=10) if o["client_order_id"] == "agy:20261207:1540:AMD:B:p2m0"
+    )
+    assert amd_row["error_message"] is None
+    assert all(
+        o["client_order_id"] != "agy:20261207:1540:AMD:B:p2m0"
+        for o in rw_db.get_failed_live_orders(limit=20)
+    )
+
+    # get_recent_daemon_events_since filters by timestamp, daemon_name, and event_type
+    rw_db.record_daemon_event("trader", "rebalance", {"status": "failed_execution"}, timestamp=now)
+    rw_db.record_daemon_event("trader", "rebalance", {"status": "completed"}, timestamp=old_ts)
+    rw_db.record_daemon_event("market-data", "bar_sync", {"status": "ok"}, timestamp=now)
+
+    evs = rw_db.get_recent_daemon_events_since(
+        now - timedelta(hours=1),
+        daemon_name="trader",
+        event_type="rebalance",
+    )
+    assert len(evs) == 1
+    assert evs[0]["details"]["status"] == "failed_execution"
+
+
 

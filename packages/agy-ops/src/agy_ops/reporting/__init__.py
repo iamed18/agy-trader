@@ -7,6 +7,7 @@ from .digests import (
     build_readiness_report,
     resolve_snapshot_benchmark_mark,
     select_benchmark_session_snapshots,
+    select_portfolio_session_snapshots,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "render_cumulative_performance_png",
     "resolve_snapshot_benchmark_mark",
     "select_benchmark_session_snapshots",
+    "select_portfolio_session_snapshots",
 ]

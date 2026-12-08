@@ -13,10 +13,13 @@ from fastapi.staticfiles import StaticFiles
 from agy_ops.daemons.common import NY_TZ
 from agy_ops.reporting.digests import (
     _pct_change,
+    build_readiness_report,
     resolve_snapshot_benchmark_mark,
     select_benchmark_session_snapshots,
+    select_portfolio_session_snapshots,
 )
 from agy_trader.core.blackout import load_universe_for_blackout, resolve_live_blackout
+from agy_trader.core.calendar import is_nyse_rth_timestamp
 from agy_trader.core.config import AppConfig, EnvSettings, load_app_config, load_universe
 from agy_trader.core.models import AssetType, ControlDials, ensure_utc
 from agy_trader.storage.db import StateDB
@@ -100,6 +103,46 @@ def _safe_load_asset_types(config_dir: Path) -> dict[str, AssetType]:
         return {}
 
 
+def _build_dashboard_execution_health(
+    resolved_data: Path,
+    resolved_config: Path,
+    *,
+    has_db: bool,
+) -> dict[str, Any]:
+    if not has_db:
+        return {
+            "readiness_status": "CRITICAL",
+            "issue_count": 1,
+            "issues": [{"check": "state_db", "severity": "critical", "message": "state.db not found"}],
+            "failed_orders_48h_count": 0,
+            "failed_orders_48h": [],
+            "daemon_errors_24h": 0,
+            "monthly_rebalance_overdue": False,
+            "rebalance_overdue_reason": None,
+            "latest_rebalance_status": None,
+            "latest_rebalance_session_date": None,
+            "latest_rebalance_error": None,
+            "latest_completed_rebalance_session": None,
+        }
+    readiness = build_readiness_report(resolved_data, resolved_config)
+    rebal = readiness.get("rebalance_health") or {}
+    failed_48h = readiness.get("failed_orders_48h") or []
+    return {
+        "readiness_status": readiness["status"],
+        "issue_count": len(readiness.get("issues", ())),
+        "issues": readiness.get("issues", ()),
+        "failed_orders_48h_count": len(failed_48h),
+        "failed_orders_48h": failed_48h,
+        "daemon_errors_24h": int((readiness.get("summary") or {}).get("daemon_errors_24h", 0)),
+        "monthly_rebalance_overdue": bool(rebal.get("is_overdue")),
+        "rebalance_overdue_reason": rebal.get("overdue_reason"),
+        "latest_rebalance_status": rebal.get("latest_status"),
+        "latest_rebalance_session_date": rebal.get("latest_session_date"),
+        "latest_rebalance_error": rebal.get("latest_error"),
+        "latest_completed_rebalance_session": rebal.get("latest_completed_session_date"),
+    }
+
+
 def _resolve_dashboard_blackout(config_dir: Path, db: StateDB | None) -> dict[str, Any]:
     settings = EnvSettings()
     universe, universe_error = load_universe_for_blackout(config_dir)
@@ -178,16 +221,24 @@ def create_dashboard_app(
         app_cfg = _safe_load_config(resolved_config)
         db = _open_readonly_db(resolved_data)
         blackout = _resolve_dashboard_blackout(resolved_config, db)
+        execution_health = _build_dashboard_execution_health(
+            resolved_data, resolved_config, has_db=(db is not None)
+        )
         if db is None:
             dials = ControlDials()
             return {
                 "has_data": False,
                 "timestamp": None,
                 "equity": app_cfg.backtest.initial_capital,
+                "equity_session": "none",
+                "rth_equity": app_cfg.backtest.initial_capital,
+                "rth_timestamp": None,
                 "cash": app_cfg.backtest.initial_capital,
                 "buying_power": app_cfg.backtest.initial_capital,
                 "daily_pnl_pct": 0.0,
                 "total_return_pct": 0.0,
+                "live_total_return_pct": 0.0,
+                "overnight_drift_pct": 0.0,
                 "drawdown_pct": 0.0,
                 "high_water_mark": app_cfg.backtest.initial_capital,
                 "gross_exposure": 0.0,
@@ -202,6 +253,7 @@ def create_dashboard_app(
                 "qmom_daily_return_pct": None,
                 "control_dials": dials.model_dump(mode="json"),
                 "blackout": blackout,
+                "execution_health": execution_health,
             }
 
         first = db.get_first_portfolio_snapshot()
@@ -212,10 +264,15 @@ def create_dashboard_app(
                 "has_data": False,
                 "timestamp": None,
                 "equity": app_cfg.backtest.initial_capital,
+                "equity_session": "none",
+                "rth_equity": app_cfg.backtest.initial_capital,
+                "rth_timestamp": None,
                 "cash": app_cfg.backtest.initial_capital,
                 "buying_power": app_cfg.backtest.initial_capital,
                 "daily_pnl_pct": 0.0,
                 "total_return_pct": 0.0,
+                "live_total_return_pct": 0.0,
+                "overnight_drift_pct": 0.0,
                 "drawdown_pct": 0.0,
                 "high_water_mark": app_cfg.backtest.initial_capital,
                 "gross_exposure": 0.0,
@@ -230,15 +287,28 @@ def create_dashboard_app(
                 "qmom_daily_return_pct": None,
                 "control_dials": dials.model_dump(mode="json"),
                 "blackout": blackout,
+                "execution_health": execution_health,
             }
 
         base_eq = float(first["equity"])
         cur_eq = float(latest["equity"])
-        total_ret_pct = ((cur_eq / base_eq) - 1.0) * 100.0 if base_eq > 0.0 else 0.0
 
         invested_first = db.get_first_invested_portfolio_snapshot()
         recent_snaps = db.get_portfolio_snapshots(limit=2000)
         latest_et_date = ensure_utc(datetime.fromisoformat(str(latest["timestamp"]))).astimezone(NY_TZ).date()
+        cur_rth_port, _ = select_portfolio_session_snapshots(recent_snaps, latest_et_date)
+        if cur_rth_port is None:
+            cur_rth_port = latest
+        rth_eq = float(cur_rth_port["equity"])
+        rth_total_ret_pct = ((rth_eq / base_eq) - 1.0) * 100.0 if base_eq > 0.0 else 0.0
+        live_total_ret_pct = ((cur_eq / base_eq) - 1.0) * 100.0 if base_eq > 0.0 else 0.0
+        overnight_drift_pct = ((cur_eq / rth_eq) - 1.0) * 100.0 if rth_eq > 0.0 else 0.0
+        latest_dt = _parse_iso_utc(str(latest["timestamp"]))
+        equity_session = (
+            "rth"
+            if (latest_dt is not None and is_nyse_rth_timestamp(latest_dt))
+            else "off_hours"
+        )
         cur_bench, prev_bench = select_benchmark_session_snapshots(recent_snaps, latest_et_date)
         if cur_bench is None:
             cur_bench = latest
@@ -298,11 +368,16 @@ def create_dashboard_app(
             "has_data": True,
             "timestamp": latest["timestamp"],
             "equity": cur_eq,
+            "equity_session": equity_session,
+            "rth_equity": rth_eq,
+            "rth_timestamp": cur_rth_port["timestamp"],
             "cash": float(latest["cash"]),
             "buying_power": float(latest["buying_power"]),
-            "daily_pnl_pct": float(latest["daily_pnl_pct"]) * 100.0,
-            "total_return_pct": round(total_ret_pct, 4),
-            "drawdown_pct": float(latest["drawdown_pct"]) * 100.0,
+            "daily_pnl_pct": float(cur_rth_port["daily_pnl_pct"]) * 100.0,
+            "total_return_pct": round(rth_total_ret_pct, 4),
+            "live_total_return_pct": round(live_total_ret_pct, 4),
+            "overnight_drift_pct": round(overnight_drift_pct, 4),
+            "drawdown_pct": float(cur_rth_port["drawdown_pct"]) * 100.0,
             "high_water_mark": float(latest["high_water_mark"]),
             "gross_exposure": float(latest["gross_exposure"]),
             "net_exposure": float(latest["net_exposure"]),
@@ -316,6 +391,7 @@ def create_dashboard_app(
             "qmom_daily_return_pct": qmom_daily_pct,
             "control_dials": dials.model_dump(mode="json"),
             "blackout": blackout,
+            "execution_health": execution_health,
         }
 
     @app.get("/api/equity-curve")
@@ -325,16 +401,25 @@ def create_dashboard_app(
         db = _open_readonly_db(resolved_data)
         if db is None:
             return {"count": 0, "series": []}
+        first = db.get_first_portfolio_snapshot()
         snaps = db.get_portfolio_snapshots(limit=limit)
         if not snaps:
             return {"count": 0, "series": []}
+
+        rth_snaps = [
+            s
+            for s in snaps
+            if (ts := _parse_iso_utc(str(s.get("timestamp", "")))) is not None
+            and is_nyse_rth_timestamp(ts)
+        ]
+        plot_snaps = rth_snaps if len(rth_snaps) >= 2 else snaps
 
         bars_1d_dir = resolved_data / "parquet" / "bars_1d"
         bar_store = ParquetBarStore(resolved_data / "parquet") if bars_1d_dir.exists() else None
         bar_cache: dict[str, Any] = {}
 
         resolved_rows: list[tuple[dict[str, Any], float | None, float | None, float | None, float | None]] = []
-        for s in snaps:
+        for s in plot_snaps:
             spy = float(s["spy_close"]) if s["spy_close"] is not None else None
             ew = float(s["ew50_index"]) if s["ew50_index"] is not None else None
             spmo = resolve_snapshot_benchmark_mark(
@@ -345,7 +430,11 @@ def create_dashboard_app(
             )
             resolved_rows.append((s, spy, ew, spmo, qmom))
 
-        base_eq = next((float(s["equity"]) for s in snaps if float(s["equity"]) > 0.0), None)
+        base_eq = (
+            float(first["equity"])
+            if first is not None and float(first["equity"]) > 0.0
+            else next((float(s["equity"]) for s in plot_snaps if float(s["equity"]) > 0.0), None)
+        )
         base_spy = next(
             (spy for s, spy, _, _, _ in resolved_rows if float(s["gross_exposure"]) > 0.0 and spy is not None and spy > 0.0),
             None,
@@ -469,6 +558,9 @@ def create_dashboard_app(
         parquet_count = _count_parquet_symbols(resolved_data)
         db = _open_readonly_db(resolved_data)
         if db is None:
+            execution_health = _build_dashboard_execution_health(
+                resolved_data, resolved_config, has_db=False
+            )
             return {
                 "wal_ok": False,
                 "wal_detail": "state.db not found",
@@ -487,6 +579,7 @@ def create_dashboard_app(
                 "last_boot": None,
                 "last_reconcile": None,
                 "last_rebalance": None,
+                "execution_health": execution_health,
                 "recent_events": [],
                 "data_counts": {
                     "parquet_symbols": parquet_count,
@@ -538,6 +631,9 @@ def create_dashboard_app(
         active_model = "ProsusAI/finbert" if settings.nlp_backend == "finbert" else "lexicon-v1"
         unscored = db.count_unscored_news(scorer_model=active_model)
 
+        execution_health = _build_dashboard_execution_health(
+            resolved_data, resolved_config, has_db=True
+        )
         return {
             "wal_ok": wal_ok,
             "wal_detail": wal_detail,
@@ -545,6 +641,7 @@ def create_dashboard_app(
             "last_boot": boot_ev[0] if boot_ev else None,
             "last_reconcile": recon_ev[0] if recon_ev else None,
             "last_rebalance": rebal_ev[0] if rebal_ev else None,
+            "execution_health": execution_health,
             "recent_events": recent_events,
             "data_counts": {
                 "parquet_symbols": parquet_count,

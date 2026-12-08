@@ -11,6 +11,7 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
+from agy_trader.core.calendar import is_nyse_trading_day, nyse_rth_close_cutoff_et
 from agy_trader.core.models import ensure_utc
 from agy_trader.data.providers import MarketDataProvider
 from agy_trader.storage.parquet_store import CANONICAL_BAR_COLUMNS
@@ -191,6 +192,16 @@ class AlpacaMarketDataProvider(MarketDataProvider):
                     raise ValueError(f"Null timestamp received for {sym}")
 
                 if canonical_tf == "1d":
+                    raw_ts_et = df["timestamp"].dt.tz_convert(NY_TZ)
+                    df = df[
+                        [
+                            is_nyse_trading_day(ts.date())
+                            and ts.time() <= nyse_rth_close_cutoff_et(ts.date())
+                            for ts in raw_ts_et
+                        ]
+                    ].copy()
+                    if df.empty:
+                        continue
                     ny_dates = df["timestamp"].dt.tz_convert(NY_TZ).dt.date
                     close_timestamps = [
                         datetime.combine(d, time(16, 0), tzinfo=NY_TZ).astimezone(UTC)

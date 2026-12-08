@@ -121,7 +121,10 @@
 
   function renderOverview(data) {
     document.getElementById("kpi-equity").textContent = fmtMoney(data.equity);
-    document.getElementById("kpi-cash").textContent = `Cash: ${fmtMoney(data.cash)} · BP: ${fmtMoney(data.buying_power)}`;
+    const sessionNote = data.equity_session === "off_hours"
+      ? ` · 23/5 off-hours (${fmtPct(data.overnight_drift_pct)} vs RTH)`
+      : "";
+    document.getElementById("kpi-cash").textContent = `Cash: ${fmtMoney(data.cash)} · BP: ${fmtMoney(data.buying_power)}${sessionNote}`;
 
     const totEl = document.getElementById("kpi-total-ret");
     totEl.textContent = fmtPct(data.total_return_pct);
@@ -163,6 +166,33 @@
       } else {
         banner.className = "blackout-banner hidden";
         banner.innerHTML = "";
+      }
+    }
+
+    const execBanner = document.getElementById("execution-alert-banner");
+    const eh = data.execution_health || {};
+    if (execBanner) {
+      const st = String(eh.readiness_status || "READY").toUpperCase();
+      const rebalSt = String(eh.latest_rebalance_status || "").toLowerCase();
+      const failedCount = Number(eh.failed_orders_48h_count || 0);
+      const errCount = Number(eh.daemon_errors_24h || 0);
+      const overdue = Boolean(eh.monthly_rebalance_overdue);
+      const rebalFailed = rebalSt === "failed_execution" || rebalSt === "error" || rebalSt === "critical";
+      if (overdue || failedCount > 0 || errCount > 0 || rebalFailed || st === "CRITICAL" || st === "DEGRADED") {
+        const isCrit = overdue || failedCount > 0 || errCount > 0 || rebalFailed || st === "CRITICAL";
+        execBanner.className = `blackout-banner ${isCrit ? "blackout-halt" : "blackout-freeze"}`;
+        const parts = [];
+        if (overdue && eh.rebalance_overdue_reason) parts.push(eh.rebalance_overdue_reason);
+        else if (rebalFailed) parts.push(`Latest rebalance ${eh.latest_rebalance_session_date || ""} failed: ${eh.latest_rebalance_error || rebalSt}`);
+        if (failedCount > 0) parts.push(`${failedCount} failed order(s) in 48h`);
+        if (errCount > 0) parts.push(`${errCount} daemon error(s) in 24h`);
+        if (parts.length === 0 && Array.isArray(eh.issues) && eh.issues.length > 0) {
+          parts.push(eh.issues.slice(0, 3).map((i) => `${i.check}: ${i.message}`).join(" · "));
+        }
+        execBanner.innerHTML = `<strong>EXECUTION HEALTH (${esc(st)}):</strong> ${esc(parts.join(" · "))}`;
+      } else {
+        execBanner.className = "blackout-banner hidden";
+        execBanner.innerHTML = "";
       }
     }
   }
@@ -211,6 +241,23 @@
             ? `${Number(o.realized_slippage_bps).toFixed(1)} / ${Number(o.backtest_budget_bps).toFixed(0)}`
             : "—";
         const ts = String(o.submitted_at || "").slice(0, 19).replace("T", " ");
+        const st = String(o.status || "");
+        const stLow = st.toLowerCase();
+        const errMsg = o.error_message ? String(o.error_message) : "";
+        let badgeCls = "";
+        if (stLow === "filled" && !errMsg) badgeCls = "badge-ok";
+        else if (
+          errMsg
+          || stLow === "error"
+          || stLow === "rejected"
+          || stLow === "suspended"
+          || stLow === "replaced"
+          || stLow === "blocked_blackout"
+          || stLow === "skipped_pass1_gate"
+        ) badgeCls = "badge-err";
+        else if (stLow === "canceled" || stLow === "expired") badgeCls = "badge-warn";
+        const errShort = errMsg.length > 80 ? `${errMsg.slice(0, 77)}...` : errMsg;
+        const errHtml = errShort ? `<div class="order-err" title="${esc(errMsg)}">${esc(errShort)}</div>` : "";
         return `<tr>
           <td class="muted">${esc(ts)}</td>
           <td><strong>${esc(o.symbol)}</strong></td>
@@ -219,7 +266,7 @@
           <td class="num">${Number(o.qty).toFixed(4).replace(/\.?0+$/, "")}</td>
           <td class="num">${o.filled_avg_price !== null ? fmtMoney(o.filled_avg_price) : "—"}</td>
           <td class="num">${slip}</td>
-          <td><span class="badge">${esc(o.status)}</span></td>
+          <td><span class="badge ${badgeCls}">${esc(st)}</span>${errHtml}</td>
         </tr>`;
       })
       .join("");
@@ -259,6 +306,24 @@
         </div>`;
       })
       .join("");
+
+    const rebalEl = document.getElementById("rebalance-status");
+    if (rebalEl) {
+      const lr = data.last_rebalance;
+      const eh = data.execution_health || {};
+      if (lr) {
+        const det = lr.details || {};
+        const sess = det.session_date || String(lr.timestamp || "").slice(0, 10);
+        const st = String(det.status || lr.status || "unknown");
+        const overdueNote = eh.monthly_rebalance_overdue ? ` · OVERDUE: ${eh.rebalance_overdue_reason || ""}` : "";
+        const errList = Array.isArray(det.errors) && det.errors.length > 0 ? ` · Error: ${String(det.errors[0]).slice(0, 100)}` : "";
+        rebalEl.textContent = `Last rebalance (${sess}): ${st}${overdueNote}${errList}`;
+      } else {
+        rebalEl.textContent = eh.monthly_rebalance_overdue
+          ? `Last rebalance: NONE · OVERDUE (${eh.rebalance_overdue_reason || ""})`
+          : "Last rebalance: none recorded";
+      }
+    }
   }
 
   function renderIntelligence(data) {

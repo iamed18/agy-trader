@@ -11,7 +11,6 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import UTC, datetime
-from datetime import time as dt_time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -19,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import structlog
 
-from agy_trader.core.calendar import is_nyse_trading_day
+from agy_trader.core.calendar import is_nyse_regular_open_at
 from agy_trader.core.models import ensure_utc
 from agy_trader.storage.db import StateDB
 
@@ -36,12 +35,8 @@ def get_process_rss_mb() -> float:
 
 
 def is_us_market_open_fallback(now_utc: datetime) -> bool:
-    """Return True if now_utc falls within regular NYSE hours (09:30-16:00 ET)."""
-    now_et = ensure_utc(now_utc).astimezone(NY_TZ)
-    if not is_nyse_trading_day(now_et.date()):
-        return False
-    cur_t = now_et.time()
-    return dt_time(9, 30) <= cur_t < dt_time(16, 0)
+    """Return True if now_utc falls within regular NYSE hours (09:30 to regular/half-day close)."""
+    return is_nyse_regular_open_at(ensure_utc(now_utc))
 
 
 def get_market_clock_info(
@@ -109,6 +104,7 @@ def configure_daemon_logging(
         processors=[
             structlog.stdlib.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.format_exc_info,
             structlog.processors.KeyValueRenderer(key_order=["event"]),
         ],
         logger_factory=structlog.stdlib.LoggerFactory(),

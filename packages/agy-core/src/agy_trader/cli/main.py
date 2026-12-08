@@ -272,8 +272,17 @@ def backfill_cmd(
             )
             return
 
+        from datetime import time as dt_time
+        from zoneinfo import ZoneInfo
+
+        from agy_trader.core.calendar import latest_completed_nyse_session_date
+
         now_utc = datetime.now(UTC)
         start_utc = now_utc - timedelta(days=days)
+        ny_tz = ZoneInfo("America/New_York")
+        bars_end_utc = datetime.combine(
+            latest_completed_nyse_session_date(now_utc), dt_time(16, 0), tzinfo=ny_tz
+        ).astimezone(UTC)
         symbols = [u.symbol for u in universe]
 
         market_provider = AlpacaMarketDataProvider(
@@ -284,7 +293,7 @@ def backfill_cmd(
         bars_map = market_provider.fetch_bars(
             symbols=symbols,
             start=start_utc,
-            end=now_utc,
+            end=bars_end_utc,
             timeframe="1d",
         )
         bars_saved = 0
@@ -1648,6 +1657,20 @@ def emergency_flatten_cmd(
             help="Override BLACKOUT_PERIOD freeze for legal/compliance-cleared emergencies",
         ),
     ] = False,
+    extended_hours: Annotated[
+        bool,
+        typer.Option(
+            "--extended-hours",
+            help="Submit collared whole-share extended-hours limit closes when outside RTH (23/5 & pre/post-market)",
+        ),
+    ] = False,
+    extended_hours_collar_bps: Annotated[
+        float,
+        typer.Option(
+            "--extended-hours-collar-bps",
+            help="Limit collar in bps when --extended-hours is active",
+        ),
+    ] = 100.0,
     data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Override data directory")] = None,
     config_dir: Annotated[Path | None, typer.Option("--config-dir", help="Override config directory")] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
@@ -1674,6 +1697,8 @@ def emergency_flatten_cmd(
                 reason=reason,
                 actor=actor,
                 override_blackout=override_blackout,
+                extended_hours=extended_hours,
+                extended_hours_collar_bps=extended_hours_collar_bps,
             )
     except (ControlPlaneError, ValidationError, ValueError, RuntimeError, OSError) as exc:
         _fail(str(exc), json_output=json_output)
@@ -1693,15 +1718,23 @@ def emergency_flatten_cmd(
     table.add_row("paper_mode", str(result["paper_mode"]))
     table.add_row("paused_new_entries", str(result["paused_new_entries"]))
     table.add_row("override_blackout", str(result.get("override_blackout", False)))
+    table.add_row("market_open", str(result.get("market_open", True)))
+    table.add_row("extended_hours", str(result.get("extended_hours", False)))
+    table.add_row("queued_for_rth_open", str(result.get("queued_for_rth_open", False)))
     table.add_row("canceled_orders", str(result["canceled_orders"]))
     table.add_row("close_orders_submitted", str(len(result["close_orders"])))
     table.add_row(
         "skipped_blackout_symbols",
         ", ".join(result.get("skipped_blackout_symbols", [])) or "none",
     )
+    table.add_row("warnings", str(len(result.get("warnings", []))))
     table.add_row("errors", str(len(result["errors"])))
     table.add_row("reason", str(result["reason"]))
     console.print(table)
+    for warn in result.get("warnings", []):
+        console.print(f"[yellow]Warning:[/yellow] {warn}")
+    for err in result.get("errors", []):
+        console.print(f"[red]Error:[/red] {err}")
     if not result["ok"]:
         raise typer.Exit(code=1)
 

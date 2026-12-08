@@ -25,6 +25,7 @@ class EnvSettings(BaseSettings):
     finnhub_api_key: str = ""
     sec_edgar_user_agent: str = ""
     discord_webhook_url: str = ""
+    discord_alert_webhook_url: str = ""
     nlp_backend: Literal["lexicon", "finbert"] = "lexicon"
     blackout_period: str = ""
     agy_data_dir: Path = Path("data")

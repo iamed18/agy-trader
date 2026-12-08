@@ -5,7 +5,7 @@ import socket
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
@@ -21,13 +21,18 @@ from agy_ops.notifications import (
     DEFAULT_DISCORD_FOOTER,
     DiscordWebhookNotifier,
     build_blackout_alert_discord_embed,
+    build_execution_alert_discord_embed,
 )
 from agy_trader.core.blackout import (
     ISSUER_SHARE_CLASS_GROUPS,
     BlackoutResolution,
     EnvBlackoutTracker,
 )
-from agy_trader.core.calendar import is_nyse_trading_day, nyse_trading_days_apart
+from agy_trader.core.calendar import (
+    is_nyse_regular_open_at,
+    is_nyse_trading_day,
+    nyse_trading_days_apart,
+)
 from agy_trader.core.config import (
     AppConfig,
     EnvSettings,
@@ -51,7 +56,9 @@ from agy_trader.execution.alpaca_broker import (
     _MIN_STOP_QTY,
     SOFTWARE_STOP_ORDER_ID,
     AlpacaBroker,
+    ReconciliationResult,
     SoftwareStopResult,
+    StopSyncResult,
     _same_side_db_stop_price,
 )
 from agy_trader.risk.engine import HardRiskEngine, PortfolioRiskState
@@ -251,6 +258,12 @@ class TraderDaemon(DaemonRunner):
         self._last_blackout_discord_sig: tuple[Any, ...] | None = None
         self._last_blackout_discord_attempt_sig: tuple[Any, ...] | None = None
         self._last_blackout_discord_attempt_at: datetime | None = None
+        self._last_exec_alert_db_sig: dict[str, tuple[Any, ...]] = {}
+        self._last_exec_alert_discord_sig: dict[str, tuple[Any, ...]] = {}
+        self._last_exec_alert_attempt_sig: dict[str, tuple[Any, ...]] = {}
+        self._last_exec_alert_attempt_at: dict[str, datetime] = {}
+        self._window_failed_sessions: dict[tuple[str, str], tuple[list[str], dict[str, Any]]] = {}
+        self._window_escalated_checkpoints: set[tuple[str, str]] = set()
 
         self.poll_interval_open_seconds = float(poll_interval_open_seconds)
         self.poll_interval_closed_seconds = float(poll_interval_closed_seconds)
@@ -287,6 +300,116 @@ class TraderDaemon(DaemonRunner):
             now_utc=now_utc,
             observed_broker_symbols=observed_broker_symbols,
         )
+
+    def _send_discord_embed(self, webhook_url: str, embed: dict[str, Any]) -> None:
+        if self._discord_notifier is not None:
+            self._discord_notifier.send_embed(
+                title=embed["title"],
+                description=embed["description"],
+                color=embed["color"],
+                fields=embed.get("fields", ()),
+                footer=embed.get("footer", DEFAULT_DISCORD_FOOTER),
+            )
+            return
+        with DiscordWebhookNotifier(webhook_url) as notifier:
+            notifier.send_embed(
+                title=embed["title"],
+                description=embed["description"],
+                color=embed["color"],
+                fields=embed.get("fields", ()),
+                footer=embed.get("footer", DEFAULT_DISCORD_FOOTER),
+            )
+
+    def _execution_alert_webhook_url(self) -> str:
+        return (
+            self.settings.discord_alert_webhook_url.strip()
+            or self.settings.discord_webhook_url.strip()
+        )
+
+    def _maybe_send_execution_alert(
+        self,
+        *,
+        kind: str,
+        session_date: str,
+        status: str,
+        now_utc: datetime,
+        checkpoint: str | None = None,
+        proposed_count: int = 0,
+        approved_count: int = 0,
+        filled_count: int = 0,
+        failed_count: int = 0,
+        gated_count: int = 0,
+        errors: Sequence[str] = (),
+        details: str = "",
+    ) -> bool:
+        err_list = [str(e) for e in errors if str(e).strip()]
+        norm_kind = kind.strip().lower()
+        sig = (
+            norm_kind,
+            session_date,
+            checkpoint or "",
+            status,
+            tuple(err_list[:6]),
+            details,
+        )
+        if sig != self._last_exec_alert_db_sig.get(norm_kind):
+            self.db.record_daemon_event(
+                self.daemon_name,
+                "execution_alert",
+                {
+                    "kind": norm_kind,
+                    "session_date": session_date,
+                    "checkpoint": checkpoint,
+                    "status": status,
+                    "proposed_count": proposed_count,
+                    "approved_count": approved_count,
+                    "filled_count": filled_count,
+                    "failed_count": failed_count,
+                    "gated_count": gated_count,
+                    "errors": err_list[:15],
+                    "details": details,
+                },
+                timestamp=now_utc,
+            )
+            self._last_exec_alert_db_sig[norm_kind] = sig
+
+        webhook_url = self._execution_alert_webhook_url()
+        if self._discord_notifier is None and not webhook_url:
+            return False
+        if sig == self._last_exec_alert_discord_sig.get(norm_kind):
+            return False
+        last_attempt_at = self._last_exec_alert_attempt_at.get(norm_kind)
+        if (
+            sig == self._last_exec_alert_attempt_sig.get(norm_kind)
+            and last_attempt_at is not None
+            and (now_utc - last_attempt_at).total_seconds() < 300.0
+        ):
+            return False
+
+        self._last_exec_alert_attempt_sig[norm_kind] = sig
+        self._last_exec_alert_attempt_at[norm_kind] = now_utc
+
+        embed = build_execution_alert_discord_embed(
+            kind=norm_kind,
+            session_date=session_date,
+            status=status,
+            checkpoint=checkpoint,
+            proposed_count=proposed_count,
+            approved_count=approved_count,
+            filled_count=filled_count,
+            failed_count=failed_count,
+            gated_count=gated_count,
+            errors=err_list,
+            details=details,
+        )
+        try:
+            self._send_discord_embed(webhook_url, embed)
+        except Exception as exc:  # noqa: BLE001 - retry on next eligible cooldown tick
+            logger.warning("execution_discord_alert_failed", kind=norm_kind, error=str(exc))
+            return False
+
+        self._last_exec_alert_discord_sig[norm_kind] = sig
+        return True
 
     def _maybe_send_blackout_alert(
         self,
@@ -333,7 +456,11 @@ class TraderDaemon(DaemonRunner):
             )
             self._last_blackout_db_sig = sig
 
-        webhook_url = self.settings.discord_webhook_url.strip()
+        webhook_url = (
+            self._execution_alert_webhook_url()
+            if blackout.halted
+            else self.settings.discord_webhook_url.strip()
+        )
         if self._discord_notifier is None and not webhook_url:
             return False
         if sig == self._last_blackout_discord_sig:
@@ -354,23 +481,7 @@ class TraderDaemon(DaemonRunner):
             affected_orders=affected_orders,
         )
         try:
-            if self._discord_notifier is not None:
-                self._discord_notifier.send_embed(
-                    title=embed["title"],
-                    description=embed["description"],
-                    color=embed["color"],
-                    fields=embed.get("fields", ()),
-                    footer=embed.get("footer", DEFAULT_DISCORD_FOOTER),
-                )
-            else:
-                with DiscordWebhookNotifier(webhook_url) as notifier:
-                    notifier.send_embed(
-                        title=embed["title"],
-                        description=embed["description"],
-                        color=embed["color"],
-                        fields=embed.get("fields", ()),
-                        footer=embed.get("footer", DEFAULT_DISCORD_FOOTER),
-                    )
+            self._send_discord_embed(webhook_url, embed)
         except Exception as exc:  # noqa: BLE001 - retry on next eligible cooldown tick
             logger.warning("blackout_discord_alert_failed", error=str(exc))
             return False
@@ -399,15 +510,64 @@ class TraderDaemon(DaemonRunner):
         fn = self._network_check_fn or self._default_network_check
         return bool(fn())
 
+    def _maybe_ratchet_hwm(self, equity: float, *, market_open: bool) -> None:
+        """Only ratchet High-Water Mark during RTH (or cold-start initialization when HWM <= 0)."""
+        if not math.isfinite(equity) or equity <= 0.0:
+            return
+        if market_open or self._high_water_mark <= 0.0:
+            self._high_water_mark = max(self._high_water_mark, equity)
+
+    def _record_recon_alerts(
+        self,
+        recon: ReconciliationResult | None,
+        *,
+        stop_sync: StopSyncResult | None = None,
+        session_date: str,
+        now_utc: datetime,
+    ) -> tuple[bool, str | None]:
+        first_err: str | None = None
+        if recon is not None and recon.failed_orders:
+            first_err = recon.failed_orders[0]
+            self._maybe_send_execution_alert(
+                kind="execution_errors",
+                session_date=session_date,
+                status="reconciled_order_failed",
+                now_utc=now_utc,
+                failed_count=len(recon.failed_orders),
+                errors=recon.failed_orders,
+            )
+        eff_stop_sync = (
+            stop_sync
+            if stop_sync is not None
+            else (recon.stop_sync_result if recon is not None else None)
+        )
+        if eff_stop_sync is not None and eff_stop_sync.errors:
+            if first_err is None:
+                first_err = eff_stop_sync.errors[0]
+            self._maybe_send_execution_alert(
+                kind="stop_sync_errors",
+                session_date=session_date,
+                status="stop_sync_errors",
+                now_utc=now_utc,
+                errors=eff_stop_sync.errors,
+            )
+        return (first_err is not None, first_err)
+
     def _seed_state_from_db(self) -> None:
         latest_snap = self.db.get_latest_portfolio_snapshot()
         if latest_snap is not None:
-            self._high_water_mark = max(
-                self._high_water_mark,
-                float(latest_snap["high_water_mark"]),
-                float(latest_snap["equity"]),
-            )
-            self._last_snapshot_at = ensure_utc(datetime.fromisoformat(latest_snap["timestamp"]))
+            snap_ts = ensure_utc(datetime.fromisoformat(latest_snap["timestamp"]))
+            persisted_hwm = float(latest_snap["high_water_mark"])
+            snap_eq = float(latest_snap["equity"])
+            if persisted_hwm > 0.0 and math.isfinite(persisted_hwm):
+                self._high_water_mark = max(self._high_water_mark, persisted_hwm)
+            if (
+                (is_nyse_regular_open_at(snap_ts) or self._high_water_mark <= 0.0)
+                and math.isfinite(snap_eq)
+                and snap_eq > 0.0
+            ):
+                self._high_water_mark = max(self._high_water_mark, snap_eq)
+            self._last_snapshot_at = snap_ts
 
     def get_sleep_seconds(self, now_utc: datetime | None = None) -> float:
         ref = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
@@ -441,7 +601,14 @@ class TraderDaemon(DaemonRunner):
             )
 
         acct = broker.get_account_state()
-        self._high_water_mark = max(self._high_water_mark, acct["equity"])
+        boot_market_open = check_market_open(now, broker.trading_client)
+        self._maybe_ratchet_hwm(acct["equity"], market_open=boot_market_open)
+        boot_exec_degraded, boot_exec_error = self._record_recon_alerts(
+            recon,
+            stop_sync=stop_sync,
+            session_date=session_date,
+            now_utc=now,
+        )
 
         boot_details = {
             "network_ok": net_ok,
@@ -451,6 +618,10 @@ class TraderDaemon(DaemonRunner):
             "missing_stop_symbols": recon.missing_stop_symbols,
             "submitted_stops": sorted(stop_sync.submitted_stops.keys()),
             "software_stops": sorted(stop_sync.software_stops.keys()),
+            "failed_orders": list(recon.failed_orders),
+            "stop_sync_errors": list(stop_sync.errors),
+            "execution_health": "degraded" if boot_exec_degraded else "ok",
+            "last_execution_error": boot_exec_error,
             "equity": round(acct["equity"], 2),
         }
         self.db.record_daemon_event(
@@ -459,7 +630,8 @@ class TraderDaemon(DaemonRunner):
             boot_details,
             timestamp=now,
         )
-        self.write_heartbeat("healthy" if net_ok else "degraded", boot_details, now_utc=now)
+        boot_hb_status = "healthy" if (net_ok and not boot_exec_degraded) else "degraded"
+        self.write_heartbeat(boot_hb_status, boot_details, now_utc=now)
 
     def _fetch_live_marks(
         self,
@@ -1120,11 +1292,7 @@ class TraderDaemon(DaemonRunner):
         successful_exec_count = sum(
             1
             for r in exec_report.records
-            if r.filled_qty > 0.0
-            or (
-                r.error is None
-                and r.status not in {"rejected", "canceled", "expired", "blocked_blackout"}
-            )
+            if r.filled_qty > 0.0 or (r.error is None and r.status == "filled")
         )
         if active_blackout.halted:
             rebalance_status = "halted_blackout"
@@ -1139,12 +1307,40 @@ class TraderDaemon(DaemonRunner):
         else:
             rebalance_status = "completed"
 
-        if rebalance_status == "completed":
+        all_errors = exec_report.errors + stop_sync.errors
+        gated_count = sum(1 for r in exec_report.records if r.status == "skipped_pass1_gate")
+        failed_orders_count = sum(
+            1
+            for r in exec_report.records
+            if (
+                r.error is not None
+                or r.status in {"rejected", "suspended", "replaced", "error", "blocked_blackout"}
+            )
+            and r.status != "skipped_pass1_gate"
+        )
+
+        if rebalance_status == "completed" and not all_errors:
             self._last_noncompleted_rebalance_at = None
             self._last_noncompleted_rebalance_reason = None
+            for cleared_kind in ("rebalance_failed", "execution_errors", "rebalance_window_missed"):
+                self._last_exec_alert_db_sig.pop(cleared_kind, None)
+                self._last_exec_alert_discord_sig.pop(cleared_kind, None)
+                self._last_exec_alert_attempt_sig.pop(cleared_kind, None)
+                self._last_exec_alert_attempt_at.pop(cleared_kind, None)
+            self._window_failed_sessions.pop((session_date, checkpoint), None)
+            logger.info(
+                "trader_rebalance_completed",
+                session_date=session_date,
+                checkpoint=checkpoint,
+                run_id=run_id,
+                proposed_count=len(proposed),
+                approved_count=approved_count,
+                successful_exec_count=successful_exec_count,
+            )
         else:
-            self._last_noncompleted_rebalance_at = now_utc
-            self._last_noncompleted_rebalance_reason = rebalance_status
+            if rebalance_status != "completed":
+                self._last_noncompleted_rebalance_at = now_utc
+                self._last_noncompleted_rebalance_reason = rebalance_status
 
         rebalance_details = {
             "session_date": session_date,
@@ -1159,12 +1355,14 @@ class TraderDaemon(DaemonRunner):
             "approved_count": approved_count,
             "successful_exec_count": successful_exec_count,
             "executed_count": len(exec_report.records),
+            "failed_orders_count": failed_orders_count,
+            "gated_count": gated_count,
             "submitted_stops": sorted(stop_sync.submitted_stops.keys()),
             "software_stops": sorted(stop_sync.software_stops.keys()),
             "untouched_blackout_positions": stop_sync.untouched_blackout_positions,
             "untouched_blackout_orders": stop_sync.untouched_blackout_orders,
             "blackout": active_blackout.to_status_dict(),
-            "errors": exec_report.errors + stop_sync.errors,
+            "errors": all_errors,
         }
         self.db.record_daemon_event(
             self.daemon_name,
@@ -1172,6 +1370,56 @@ class TraderDaemon(DaemonRunner):
             rebalance_details,
             timestamp=now_utc,
         )
+
+        is_failure = rebalance_status not in {"completed", "paused"} or bool(all_errors)
+        if is_failure:
+            if rebalance_status not in {"completed", "paused"}:
+                alert_kind = "rebalance_failed"
+            elif exec_report.errors:
+                alert_kind = "execution_errors"
+            else:
+                alert_kind = "stop_sync_errors"
+
+            logger.error(
+                "trader_rebalance_failed",
+                session_date=session_date,
+                checkpoint=checkpoint,
+                status=rebalance_status,
+                run_id=run_id,
+                proposed_count=len(proposed),
+                approved_count=approved_count,
+                successful_exec_count=successful_exec_count,
+                failed_orders_count=failed_orders_count,
+                gated_count=gated_count,
+                errors=all_errors[:10],
+            )
+            self._maybe_send_execution_alert(
+                kind=alert_kind,
+                session_date=session_date,
+                checkpoint=checkpoint,
+                status=rebalance_status,
+                now_utc=now_utc,
+                proposed_count=len(proposed),
+                approved_count=approved_count,
+                filled_count=successful_exec_count,
+                failed_count=failed_orders_count,
+                gated_count=gated_count,
+                errors=all_errors,
+                details=f"Rebalance ended with status={rebalance_status}",
+            )
+            if rebalance_status not in {"completed", "paused"}:
+                self._window_failed_sessions[(session_date, checkpoint)] = (
+                    list(all_errors),
+                    {
+                        "status": rebalance_status,
+                        "proposed_count": len(proposed),
+                        "approved_count": approved_count,
+                        "filled_count": successful_exec_count,
+                        "failed_count": failed_orders_count,
+                        "gated_count": gated_count,
+                    },
+                )
+
         del bars_with_proxy, scored_news
         release_memory()
         return rebalance_details
@@ -1192,6 +1440,11 @@ class TraderDaemon(DaemonRunner):
 
         # 1. Fast cycle broker reconciliation + stop verification + live BLACKOUT_PERIOD check
         recon = broker.reconcile_with_broker(daemon_name=self.daemon_name, record_if_clean=False)
+        init_recon_degraded, init_recon_error = self._record_recon_alerts(
+            recon,
+            session_date=session_date,
+            now_utc=now,
+        )
         acct = broker.get_account_state()
         positions = broker.get_broker_positions()
         open_orders = broker._fetch_open_orders()
@@ -1222,27 +1475,28 @@ class TraderDaemon(DaemonRunner):
         last_equity = acct["last_equity"]
         daily_pnl_pct = (equity - last_equity) / last_equity if last_equity > 1e-9 else 0.0
 
-        self._high_water_mark = max(self._high_water_mark, equity)
+        self._maybe_ratchet_hwm(equity, market_open=market_open)
         drawdown_pct = (
             min(0.0, (equity - self._high_water_mark) / self._high_water_mark)
             if self._high_water_mark > 1e-9
             else 0.0
         )
 
-        # 2. Kill-switch auto-pause checks
+        # 2. Kill-switch auto-pause checks (RTH only so 23/5 overnight spikes/gaps never auto-halt)
         cp = ControlPlane(self.db)
         dials = cp.get_dials()
         kill_switch_triggered: str | None = None
-        if daily_pnl_pct <= -app_cfg.risk.daily_loss_halt_pct:
-            kill_switch_triggered = (
-                f"Daily loss kill-switch breached ({daily_pnl_pct:.2%} <= "
-                f"-{app_cfg.risk.daily_loss_halt_pct:.2%})"
-            )
-        elif drawdown_pct <= -app_cfg.risk.max_drawdown_halt_pct:
-            kill_switch_triggered = (
-                f"Max drawdown kill-switch breached ({drawdown_pct:.2%} <= "
-                f"-{app_cfg.risk.max_drawdown_halt_pct:.2%})"
-            )
+        if market_open:
+            if daily_pnl_pct <= -app_cfg.risk.daily_loss_halt_pct:
+                kill_switch_triggered = (
+                    f"Daily loss kill-switch breached ({daily_pnl_pct:.2%} <= "
+                    f"-{app_cfg.risk.daily_loss_halt_pct:.2%})"
+                )
+            elif drawdown_pct <= -app_cfg.risk.max_drawdown_halt_pct:
+                kill_switch_triggered = (
+                    f"Max drawdown kill-switch breached ({drawdown_pct:.2%} <= "
+                    f"-{app_cfg.risk.max_drawdown_halt_pct:.2%})"
+                )
 
         if kill_switch_triggered is not None and not dials.pause_new_entries:
             dials = cp.set_pause(
@@ -1257,9 +1511,21 @@ class TraderDaemon(DaemonRunner):
                 {"kind": "kill_switch", "reason": kill_switch_triggered},
                 timestamp=now,
             )
+            logger.error("trader_kill_switch_triggered", reason=kill_switch_triggered)
+            self._maybe_send_execution_alert(
+                kind="kill_switch",
+                session_date=session_date,
+                status="paused_kill_switch",
+                now_utc=now,
+                errors=[kill_switch_triggered],
+                details=kill_switch_triggered,
+            )
 
         # 2b. Hybrid Software Fractional Stop Watcher (strictly when market_open == True and not blackout.halted)
         sw_stop_result: SoftwareStopResult | None = None
+        sw_recon: ReconciliationResult | None = None
+        sw_recon_degraded = False
+        sw_recon_error: str | None = None
         if market_open and not blackout.halted and positions:
             db_pos_map = {p["symbol"]: p for p in self.db.get_live_positions()}
             sw_watch_syms: list[str] = []
@@ -1320,10 +1586,37 @@ class TraderDaemon(DaemonRunner):
                         sw_stop_result.model_dump(mode="json"),
                         timestamp=now,
                     )
+                sw_failed = [
+                    t for t in sw_stop_result.triggered if t.status in {"rejected", "error"} or t.error is not None
+                ]
+                if sw_stop_result.errors or sw_failed:
+                    existing_sw_errs = set(sw_stop_result.errors)
+                    sw_errs = list(sw_stop_result.errors) + [
+                        t.error or f"{t.symbol}: software stop {t.status} (broker failure)"
+                        for t in sw_failed
+                        if (t.error or "") not in existing_sw_errs
+                    ]
+                    self._maybe_send_execution_alert(
+                        kind="software_stop_error",
+                        session_date=session_date,
+                        status="software_stop_error",
+                        now_utc=now,
+                        failed_count=len(sw_errs),
+                        errors=sw_errs,
+                    )
                 if sw_stop_result.triggered:
-                    broker.reconcile_with_broker(daemon_name=self.daemon_name, record_if_clean=False)
+                    sw_recon = broker.reconcile_with_broker(
+                        daemon_name=self.daemon_name,
+                        record_if_clean=False,
+                    )
+                    sw_recon_degraded, sw_recon_error = self._record_recon_alerts(
+                        sw_recon,
+                        session_date=session_date,
+                        now_utc=now,
+                    )
                     acct = broker.get_account_state()
                     positions = broker.get_broker_positions()
+                    open_orders = broker._fetch_open_orders()
                     equity = acct["equity"]
                     cash = acct["cash"]
                     buying_power = acct["buying_power"]
@@ -1331,7 +1624,7 @@ class TraderDaemon(DaemonRunner):
                     daily_pnl_pct = (
                         (equity - last_equity) / last_equity if last_equity > 1e-9 else 0.0
                     )
-                    self._high_water_mark = max(self._high_water_mark, equity)
+                    self._maybe_ratchet_hwm(equity, market_open=market_open)
                     drawdown_pct = (
                         min(0.0, (equity - self._high_water_mark) / self._high_water_mark)
                         if self._high_water_mark > 1e-9
@@ -1355,11 +1648,16 @@ class TraderDaemon(DaemonRunner):
             if market_open
             else None
         )
+        has_open_swstp = any(
+            ":swstp:" in str(getattr(o, "client_order_id", "")).lower()
+            for o in open_orders
+        )
         should_rebalance = (
             market_open
             and active_ckpt is not None
             and not self.db.has_session_rebalance_completed(session_date, active_ckpt)
             and not (sw_stop_result is not None and sw_stop_result.has_open_orders)
+            and not has_open_swstp
         )
         if should_rebalance and self._last_noncompleted_rebalance_at is not None:
             blocker_cleared = (
@@ -1423,13 +1721,43 @@ class TraderDaemon(DaemonRunner):
             buying_power = acct["buying_power"]
             last_equity = acct["last_equity"]
             daily_pnl_pct = (equity - last_equity) / last_equity if last_equity > 1e-9 else 0.0
-            self._high_water_mark = max(self._high_water_mark, equity)
+            self._maybe_ratchet_hwm(equity, market_open=market_open)
             drawdown_pct = (
                 min(0.0, (equity - self._high_water_mark) / self._high_water_mark)
                 if self._high_water_mark > 1e-9
                 else 0.0
             )
             due_for_snapshot = True
+
+        # Escalate once per (session_date, checkpoint) if a failed rebalance window closed incomplete
+        for (fail_date, fail_ckpt), (fail_errs, fail_counts) in list(self._window_failed_sessions.items()):
+            if (
+                (fail_date < session_date or active_ckpt != fail_ckpt)
+                and (fail_date, fail_ckpt) not in self._window_escalated_checkpoints
+                and not self.db.has_session_rebalance_completed(fail_date, fail_ckpt)
+            ):
+                self._window_escalated_checkpoints.add((fail_date, fail_ckpt))
+                self._window_failed_sessions.pop((fail_date, fail_ckpt), None)
+                logger.error(
+                    "trader_rebalance_window_missed",
+                    session_date=fail_date,
+                    checkpoint=fail_ckpt,
+                    status=fail_counts.get("status"),
+                    errors=fail_errs[:10],
+                )
+                self._maybe_send_execution_alert(
+                    kind="rebalance_window_missed",
+                    session_date=fail_date,
+                    checkpoint=fail_ckpt,
+                    status=str(fail_counts.get("status", "failed_execution")),
+                    now_utc=now,
+                    proposed_count=int(fail_counts.get("proposed_count", 0)),
+                    approved_count=int(fail_counts.get("approved_count", 0)),
+                    filled_count=int(fail_counts.get("filled_count", 0)),
+                    failed_count=int(fail_counts.get("failed_count", 0)),
+                    gated_count=int(fail_counts.get("gated_count", 0)),
+                    errors=fail_errs,
+                )
 
         # 4. Bounded portfolio snapshot recording
         snapshot_recorded = False
@@ -1470,8 +1798,53 @@ class TraderDaemon(DaemonRunner):
             self._last_snapshot_at = now
             snapshot_recorded = True
 
-        hb_status = "healthy" if market_open else "idle_market_closed"
-        details = {
+        has_exec_degradation = False
+        last_exec_error: str | None = None
+        if kill_switch_triggered is not None:
+            has_exec_degradation = True
+            last_exec_error = kill_switch_triggered
+        elif init_recon_degraded:
+            has_exec_degradation = True
+            last_exec_error = init_recon_error
+        elif sw_stop_result is not None and sw_stop_result.errors:
+            has_exec_degradation = True
+            last_exec_error = sw_stop_result.errors[0]
+        elif sw_recon_degraded:
+            has_exec_degradation = True
+            last_exec_error = sw_recon_error
+        elif (
+            today_failed := [
+                (fail_errs, fail_counts)
+                for (d, _), (fail_errs, fail_counts) in self._window_failed_sessions.items()
+                if d == session_date
+            ]
+        ):
+            has_exec_degradation = True
+            last_errs, last_counts = today_failed[-1]
+            last_exec_error = (
+                last_errs[0]
+                if last_errs
+                else str(last_counts.get("status", "failed_execution"))
+            )
+        else:
+            recent_rebals = self.db.get_daemon_events(
+                daemon_name=self.daemon_name, event_type="rebalance", limit=1
+            )
+            if recent_rebals:
+                rd = recent_rebals[0]["details"]
+                if str(rd.get("session_date", "")) == session_date and (
+                    str(rd.get("status", "")) not in {"completed", "paused", "ok", "success"}
+                    or bool(rd.get("errors"))
+                ):
+                    has_exec_degradation = True
+                    r_errs = rd.get("errors") or []
+                    last_exec_error = str(r_errs[0]) if r_errs else str(rd.get("status"))
+
+        if has_exec_degradation:
+            hb_status = "degraded"
+        else:
+            hb_status = "healthy" if market_open else "idle_market_closed"
+        details: dict[str, Any] = {
             "market_open": market_open,
             "open_positions": len(positions),
             "equity": round(equity, 2),
@@ -1480,6 +1853,8 @@ class TraderDaemon(DaemonRunner):
             "paused": dials.pause_new_entries,
             "blackout": blackout.to_status_dict(),
             "rebalance_ran": rebalance_result is not None,
+            "execution_health": "degraded" if has_exec_degradation else "ok",
+            "last_execution_error": last_exec_error,
             "snapshot_recorded": snapshot_recorded,
             "software_stops_triggered": (
                 [t.symbol for t in sw_stop_result.triggered] if sw_stop_result else []

@@ -54,3 +54,6 @@ warn_unused_ignores = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "alpaca_paper: opt-in live Alpaca Paper integration tests (requires AGY_RUN_ALPACA_PAPER_TEST=1)",
+]

@@ -51,16 +51,53 @@ def is_nyse_trading_day(d: date) -> bool:
 _NY_TZ = ZoneInfo("America/New_York")
 
 
-def nyse_rth_close_cutoff_et(d: date) -> time:
-    """Return NYSE regular-session close cutoff time in ET (with 10-minute grace window)."""
+def nyse_rth_close_et(d: date) -> time:
+    """Return NYSE regular-session close time in ET (13:00 on half-days, 16:00 otherwise)."""
     if not is_nyse_trading_day(d):
-        return time(16, 10)
+        return time(16, 0)
     is_day_after_thanksgiving = d.month == 11 and (d - timedelta(days=1)) in nyse_holidays_for_year(d.year)
     is_christmas_eve = d.month == 12 and d.day == 24
     is_july_3 = d.month == 7 and d.day == 3
     if is_day_after_thanksgiving or is_christmas_eve or is_july_3:
-        return time(13, 10)
-    return time(16, 10)
+        return time(13, 0)
+    return time(16, 0)
+
+
+def nyse_rth_close_cutoff_et(d: date) -> time:
+    """Return NYSE regular-session close cutoff time in ET (with 10-minute grace window)."""
+    close_t = nyse_rth_close_et(d)
+    return (datetime.combine(d, close_t) + timedelta(minutes=10)).time()
+
+
+def is_nyse_regular_open_at(ts_utc: datetime) -> bool:
+    """Return True iff ts_utc falls strictly inside NYSE regular trading hours [09:30, close)."""
+    ts = ts_utc if ts_utc.tzinfo is not None else ts_utc.replace(tzinfo=UTC)
+    ts_et = ts.astimezone(_NY_TZ)
+    d_et = ts_et.date()
+    if not is_nyse_trading_day(d_et):
+        return False
+    return time(9, 30) <= ts_et.time() < nyse_rth_close_et(d_et)
+
+
+def latest_completed_nyse_session_date(
+    now_utc: datetime,
+    *,
+    finalized_after_et: time | None = None,
+) -> date:
+    """Return the most recent NYSE trading date whose RTH close bar is finalized."""
+    ts = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+    ts_et = ts.astimezone(_NY_TZ)
+    d_et = ts_et.date()
+    if is_nyse_trading_day(d_et):
+        cutoff = finalized_after_et or (
+            datetime.combine(d_et, nyse_rth_close_et(d_et)) + timedelta(minutes=5)
+        ).time()
+        if ts_et.time() >= cutoff:
+            return d_et
+    probe = d_et - timedelta(days=1)
+    while not is_nyse_trading_day(probe):
+        probe -= timedelta(days=1)
+    return probe
 
 
 def is_nyse_rth_timestamp(ts_utc: datetime) -> bool:

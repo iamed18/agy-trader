@@ -231,6 +231,7 @@ class StateDB:
                         reference_price REAL NOT NULL,
                         realized_slippage_bps REAL,
                         is_risk_reducing INTEGER NOT NULL,
+                        error_message TEXT,
                         submitted_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
@@ -311,6 +312,12 @@ class StateDB:
                 conn.execute("ALTER TABLE portfolio_snapshots ADD COLUMN spmo_close REAL")
             if "qmom_close" not in existing_snap_cols:
                 conn.execute("ALTER TABLE portfolio_snapshots ADD COLUMN qmom_close REAL")
+            existing_order_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(live_orders)").fetchall()
+            }
+            if "error_message" not in existing_order_cols:
+                conn.execute("ALTER TABLE live_orders ADD COLUMN error_message TEXT")
 
     def _load_symbols_map(
         self, conn: sqlite3.Connection, article_ids: list[str]
@@ -1097,6 +1104,7 @@ class StateDB:
 
     @staticmethod
     def _row_to_live_order(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "client_order_id": str(row["client_order_id"]),
             "broker_order_id": (
@@ -1123,6 +1131,11 @@ class StateDB:
                 else None
             ),
             "is_risk_reducing": bool(row["is_risk_reducing"]),
+            "error_message": (
+                str(row["error_message"])
+                if "error_message" in keys and row["error_message"] is not None
+                else None
+            ),
             "submitted_at": str(row["submitted_at"]),
             "updated_at": str(row["updated_at"]),
         }
@@ -1145,6 +1158,7 @@ class StateDB:
         filled_qty: float = 0.0,
         filled_avg_price: float | None = None,
         realized_slippage_bps: float | None = None,
+        error_message: str | None = None,
         submitted_at: datetime | str | None = None,
         updated_at: datetime | str | None = None,
     ) -> None:
@@ -1156,6 +1170,12 @@ class StateDB:
             raise ValueError("symbol must not be empty")
         sub_iso = _coerce_ts_iso(submitted_at)
         upd_iso = _coerce_ts_iso(updated_at)
+        norm_status = status.strip().lower()
+        clean_err: str | None = None
+        if error_message is not None and error_message.strip():
+            clean_err = error_message.strip()[:1000]
+        if norm_status == "filled":
+            clean_err = None
 
         with closing(self._connect()) as conn, conn:
             conn.execute(
@@ -1164,8 +1184,9 @@ class StateDB:
                     client_order_id, broker_order_id, run_id, symbol, side,
                     order_type, qty, limit_price, stop_price, status,
                     filled_qty, filled_avg_price, reference_price,
-                    realized_slippage_bps, is_risk_reducing, submitted_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    realized_slippage_bps, is_risk_reducing, error_message,
+                    submitted_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_order_id) DO UPDATE SET
                     broker_order_id = COALESCE(excluded.broker_order_id, live_orders.broker_order_id),
                     status = excluded.status,
@@ -1176,6 +1197,14 @@ class StateDB:
                     realized_slippage_bps = COALESCE(
                         excluded.realized_slippage_bps, live_orders.realized_slippage_bps
                     ),
+                    error_message = CASE
+                        WHEN excluded.status IN (
+                            'new', 'accepted', 'partially_filled', 'pending_new',
+                            'accepted_for_bidding', 'calculated', 'filled'
+                        ) AND excluded.error_message IS NULL THEN NULL
+                        WHEN excluded.status = 'filled' THEN NULL
+                        ELSE COALESCE(excluded.error_message, live_orders.error_message)
+                    END,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -1188,7 +1217,7 @@ class StateDB:
                     float(qty),
                     float(limit_price) if limit_price is not None else None,
                     float(stop_price) if stop_price is not None else None,
-                    status.strip().lower(),
+                    norm_status,
                     float(filled_qty),
                     float(filled_avg_price) if filled_avg_price is not None else None,
                     float(reference_price),
@@ -1198,6 +1227,7 @@ class StateDB:
                         else None
                     ),
                     int(bool(is_risk_reducing)),
+                    clean_err,
                     sub_iso,
                     upd_iso,
                 ),
@@ -1254,6 +1284,50 @@ class StateDB:
                     )
                     ORDER BY submitted_at ASC, rowid ASC
                     """
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if self._is_missing_table(exc):
+                return []
+            raise
+        return [self._row_to_live_order(row) for row in rows]
+
+    def get_failed_live_orders(
+        self,
+        *,
+        since_utc: datetime | str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return recent failed/rejected/gated live orders (handles pre-migration read-only DBs)."""
+        since_iso = _coerce_ts_iso(since_utc) if since_utc is not None else None
+        try:
+            with closing(self._connect()) as conn:
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(live_orders)").fetchall()
+                }
+                if not cols:
+                    return []
+                fail_cond = (
+                    "(status IN ('error', 'rejected', 'suspended', 'replaced', 'blocked_blackout', 'skipped_pass1_gate') "
+                    "OR (error_message IS NOT NULL AND error_message != ''))"
+                    if "error_message" in cols
+                    else "status IN ('error', 'rejected', 'suspended', 'replaced', 'blocked_blackout', 'skipped_pass1_gate')"
+                )
+                clauses = [fail_cond]
+                params: list[Any] = []
+                if since_iso is not None:
+                    clauses.append("updated_at >= ?")
+                    params.append(since_iso)
+                params.append(limit)
+                rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM live_orders
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    params,
                 ).fetchall()
         except sqlite3.OperationalError as exc:
             if self._is_missing_table(exc):
@@ -1577,6 +1651,50 @@ class StateDB:
                     SELECT id, timestamp, daemon_name, event_type, details_json
                     FROM daemon_events
                     {where_sql}
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if self._is_missing_table(exc):
+                return []
+            raise
+        return [
+            {
+                "id": int(row["id"]),
+                "timestamp": str(row["timestamp"]),
+                "daemon_name": str(row["daemon_name"]),
+                "event_type": str(row["event_type"]),
+                "details": json.loads(str(row["details_json"])),
+            }
+            for row in rows
+        ]
+
+    def get_recent_daemon_events_since(
+        self,
+        since_utc: datetime | str,
+        *,
+        daemon_name: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = ["timestamp >= ?"]
+        params: list[Any] = [_coerce_ts_iso(since_utc)]
+        if daemon_name is not None:
+            clauses.append("daemon_name = ?")
+            params.append(daemon_name.strip())
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type.strip().lower())
+        params.append(limit)
+        try:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT id, timestamp, daemon_name, event_type, details_json
+                    FROM daemon_events
+                    WHERE {' AND '.join(clauses)}
                     ORDER BY timestamp DESC, id DESC
                     LIMIT ?
                     """,

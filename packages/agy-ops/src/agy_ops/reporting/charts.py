@@ -75,23 +75,15 @@ def render_cumulative_performance_png(
     if len(parsed_window) < 2:
         return None
 
-    # Keep first row, all NYSE RTH rows, and final row to compress dead overnight/weekend gaps.
+    # Keep strict NYSE RTH rows (>=2 required) so 23/5 overnight equity drift never compares against frozen 16:00 ET benchmarks.
     rth_indices = [
         idx
         for idx, (_, ts_et) in enumerate(parsed_window)
-        if idx == 0 or idx == len(parsed_window) - 1 or is_nyse_rth_timestamp(ts_et)
+        if is_nyse_rth_timestamp(ts_et)
     ]
-    rth_body_count = sum(
-        1 for _, ts_et in parsed_window if is_nyse_rth_timestamp(ts_et)
-    )
-    used_rth_filter = rth_body_count >= 2
-    if len(rth_indices) >= 2 and used_rth_filter:
-        seen: set[int] = set()
-        selected: list[tuple[dict[str, Any], datetime]] = []
-        for idx in rth_indices:
-            if idx not in seen:
-                seen.add(idx)
-                selected.append(parsed_window[idx])
+    used_rth_filter = len(rth_indices) >= 2
+    if used_rth_filter:
+        selected = [parsed_window[idx] for idx in rth_indices]
     else:
         selected = parsed_window
 

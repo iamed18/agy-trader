@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import plistlib
 import shutil
@@ -12,8 +13,11 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pandas as pd
 import pytest
+import respx
+import structlog
 import yaml
 from alpaca.trading.enums import QueryOrderStatus
 
@@ -33,6 +37,7 @@ from agy_ops.deploy.service_manifests import (
     write_service_manifests,
 )
 from agy_trader.core.config import EnvSettings, load_app_config, load_universe
+from agy_trader.core.control_plane import ControlPlane
 from agy_trader.core.models import (
     EarningsEvent,
     MacroPoint,
@@ -1704,3 +1709,552 @@ def test_software_stop_rejects_stale_and_stub_quotes_and_defers_rebalance_with_b
     res_defer = daemon.run_once(now_utc=rebal_now)  # > 300s after midday (11:00 ET vs 15:45 ET)
     assert res_defer["software_stops_triggered"] == ["MINI"]
     assert res_defer["rebalance_ran"] is False  # Deferred while software stop is non-terminal!
+
+
+def test_configure_daemon_logging_formats_exception_traceback(tmp_path: Path) -> None:
+    configure_daemon_logging(tmp_path, "tbcheck")
+    test_logger = structlog.get_logger("tests.traceback")
+    try:
+        raise RuntimeError("sentinel_traceback_error")
+    except RuntimeError:
+        test_logger.exception("tb_event")
+
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    content = (tmp_path / "logs" / "tbcheck.log").read_text(encoding="utf-8")
+    assert "tb_event" in content
+    assert "Traceback (most recent call last)" in content
+    assert "RuntimeError: sentinel_traceback_error" in content
+
+
+@respx.mock
+def test_trader_daemon_execution_alerts_dedup_escalation_and_heartbeat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NLP_BACKEND", "lexicon")
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("DISCORD_ALERT_WEBHOOK_URL", raising=False)
+
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    raw_strat = yaml.safe_load((REPO_CONFIG_DIR / "strategy.yaml").read_text(encoding="utf-8"))
+    raw_strat["strategy"]["rebalance_checkpoints_et"] = ["15:40"]
+    (cfg_dir / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+    shutil.copy2(REPO_CONFIG_DIR / "universe.yaml", cfg_dir / "universe.yaml")
+
+    db = StateDB(data_dir / "state.db")
+    bar_store = ParquetBarStore(data_dir / "parquet")
+    universe = load_universe(cfg_dir)
+    generate_synthetic_dataset(universe=universe, bar_store=bar_store, db=db, days=320, seed=19)
+    from agy_trader.cli.main import _score_unscored_news
+
+    _score_unscored_news(db, LexiconSentimentScorer())
+
+    spy_df = bar_store.load_bars("SPY", "1d")
+    last_bar_date = ensure_utc(spy_df["timestamp"].iloc[-1].to_pydatetime()).date()
+    win_start = datetime(last_bar_date.year, last_bar_date.month, last_bar_date.day, 20, 42, tzinfo=UTC)
+    win_retry = win_start + timedelta(minutes=6)
+    win_closed = datetime(last_bar_date.year, last_bar_date.month, last_bar_date.day, 21, 0, tzinfo=UTC)
+
+    main_webhook = "https://discord.com/api/webhooks/123456789012345678/main_token_abc"
+    alert_webhook = "https://discord.com/api/webhooks/123456789012345678/alert_token_xyz"
+    main_route = respx.post(main_webhook).mock(return_value=httpx.Response(204))
+    alert_route = respx.post(alert_webhook).mock(return_value=httpx.Response(204))
+
+    tc = _FakeTradingClient()
+    tc.clock_open = True
+    settings = EnvSettings(
+        alpaca_api_key="paper-key",
+        alpaca_secret_key="paper-secret",
+        alpaca_paper=True,
+        nlp_backend="lexicon",
+        agy_data_dir=data_dir,
+        agy_config_dir=cfg_dir,
+        discord_webhook_url=main_webhook,
+        discord_alert_webhook_url=alert_webhook,
+    )
+    broker = AlpacaBroker(
+        settings,
+        db,
+        trading_client=tc,
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=lambda _: None,
+        now_fn=lambda: win_start,
+    )
+
+    from agy_trader.execution.alpaca_broker import ExecutionReport
+
+    def _fail_execute(*args: Any, **kwargs: Any) -> ExecutionReport:
+        return ExecutionReport(
+            run_id=str(kwargs.get("run_id", "r-fail")),
+            session_date=last_bar_date.isoformat(),
+            checkpoint="15:40",
+            started_at=win_start,
+            completed_at=win_start,
+            records=[],
+            errors=["MDT: 40310000 held_for_orders"],
+        )
+
+    monkeypatch.setattr(broker, "execute_verdicts", _fail_execute)
+
+    daemon = TraderDaemon(
+        settings,
+        data_dir,
+        cfg_dir,
+        db=db,
+        bar_store=bar_store,
+        broker=broker,
+        network_check_fn=lambda: True,
+    )
+
+    # 1) First failure inside window alerts immediately to DISCORD_ALERT_WEBHOOK_URL & degrades heartbeat
+    res1 = daemon.run_once(now_utc=win_start)
+    assert res1["rebalance_ran"] is True
+    assert alert_route.call_count == 1
+    assert main_route.call_count == 0
+    payload1 = json.loads(alert_route.calls[0].request.content.decode("utf-8"))
+    assert "Trade Execution Failed" in payload1["embeds"][0]["title"]
+    assert "40310000" in json.dumps(payload1)
+
+    hb = db.get_daemon_heartbeats()["trader"]
+    assert hb["status"] == "degraded"
+    assert hb["details"]["execution_health"] == "degraded"
+
+    # 2) Identical failure on retry 6 min later is deduped on Discord
+    res2 = daemon.run_once(now_utc=win_retry)
+    assert res2["rebalance_ran"] is True
+    assert alert_route.call_count == 1
+
+    # 3) Window closed incomplete (16:00 ET) -> sends single rebalance_window_missed escalation
+    daemon.run_once(now_utc=win_closed)
+    assert alert_route.call_count == 2
+    payload2 = json.loads(alert_route.calls[1].request.content.decode("utf-8"))
+    assert "Rebalance Window Missed" in payload2["embeds"][0]["title"]
+
+    # Subsequent tick after window close does NOT re-escalate
+    daemon.run_once(now_utc=win_closed + timedelta(minutes=2))
+    assert alert_route.call_count == 2
+
+    # 4) Software stop error triggers immediate software_stop_error alert
+    tc.positions = [_FakePosition("MINI", "0.45", "500.00", "470.00", "-13.50", side="long")]
+    db.replace_live_positions(
+        [
+            {
+                "symbol": "MINI",
+                "qty": 0.45,
+                "avg_entry_price": 500.0,
+                "market_price": 500.0,
+                "unrealized_pnl": 0.0,
+                "stop_order_id": "software",
+                "stop_price": 475.0,
+                "updated_at": win_closed,
+            }
+        ]
+    )
+    sw_time = win_closed + timedelta(minutes=10)
+    daemon._snapshot_client = types.SimpleNamespace(
+        get_stock_snapshot=lambda req: {
+            s: types.SimpleNamespace(
+                latest_trade=types.SimpleNamespace(
+                    price=470.0 if s == "MINI" else 100.0, timestamp=sw_time
+                ),
+                latest_quote=None,
+                minute_bar=None,
+                daily_bar=None,
+            )
+            for s in ([req.symbol_or_symbols] if isinstance(req.symbol_or_symbols, str) else req.symbol_or_symbols)
+        }
+    )
+
+    def _fail_sw(req: Any) -> _FakeOrder:
+        raise RuntimeError("sw_stop_submit_failed")
+
+    tc.submit_order = _fail_sw  # type: ignore[method-assign]
+    daemon.run_once(now_utc=sw_time)
+    assert alert_route.call_count == 3
+    payload3 = json.loads(alert_route.calls[2].request.content.decode("utf-8"))
+    assert "Software Stop" in payload3["embeds"][0]["title"]
+
+    # 5) Drawdown kill-switch alert routes to DISCORD_WEBHOOK_URL when DISCORD_ALERT_WEBHOOK_URL is empty
+    daemon.settings = daemon.settings.model_copy(update={"discord_alert_webhook_url": ""})
+    daemon._high_water_mark = 200_000.0
+    tc.account.equity = "100000.00"  # -50% drawdown > 14% halt
+    daemon.run_once(now_utc=sw_time + timedelta(minutes=2))
+    assert main_route.call_count == 1
+    payload4 = json.loads(main_route.calls[0].request.content.decode("utf-8"))
+    assert "Kill-Switch" in payload4["embeds"][0]["title"]
+
+    # 6) Alternating stop_sync_errors and rebalance_failed keep independent per-kind dedupe (no spam)
+    t_alt = sw_time + timedelta(minutes=5)
+    assert (
+        daemon._maybe_send_execution_alert(
+            kind="stop_sync_errors",
+            session_date="2026-12-07",
+            status="stop_sync_errors",
+            now_utc=t_alt,
+            errors=["NVDA stop failed"],
+        )
+        is True
+    )
+    assert (
+        daemon._maybe_send_execution_alert(
+            kind="rebalance_failed",
+            session_date="2026-12-07",
+            checkpoint="13:00",
+            status="failed_execution",
+            now_utc=t_alt,
+            errors=["AMD error"],
+        )
+        is True
+    )
+    assert main_route.call_count == 3
+    # Repeating the identical alternating signatures must be suppressed
+    assert (
+        daemon._maybe_send_execution_alert(
+            kind="stop_sync_errors",
+            session_date="2026-12-07",
+            status="stop_sync_errors",
+            now_utc=t_alt + timedelta(seconds=30),
+            errors=["NVDA stop failed"],
+        )
+        is False
+    )
+    assert (
+        daemon._maybe_send_execution_alert(
+            kind="rebalance_failed",
+            session_date="2026-12-07",
+            checkpoint="13:00",
+            status="failed_execution",
+            now_utc=t_alt + timedelta(seconds=30),
+            errors=["AMD error"],
+        )
+        is False
+    )
+    assert main_route.call_count == 3
+
+
+@respx.mock
+def test_23_5_overnight_hwm_kill_switch_gating_market_cutoff_and_recon_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 23/5 overnight ticks do not ratchet HWM or trip kill-switches, _canonical_daily_end clamps to finalized RTH, and reconciled order failures alert."""
+    from agy_ops.daemons.common import NY_TZ
+
+    monkeypatch.setenv("NLP_BACKEND", "lexicon")
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("DISCORD_ALERT_WEBHOOK_URL", raising=False)
+
+    data_dir = tmp_path / "data_23_5"
+    cfg_dir = tmp_path / "cfg_23_5"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    raw_strat = yaml.safe_load((REPO_CONFIG_DIR / "strategy.yaml").read_text(encoding="utf-8"))
+    (cfg_dir / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+    shutil.copy2(REPO_CONFIG_DIR / "universe.yaml", cfg_dir / "universe.yaml")
+
+    db = StateDB(data_dir / "state.db")
+    bar_store = ParquetBarStore(data_dir / "parquet")
+    universe = load_universe(cfg_dir)
+    generate_synthetic_dataset(universe=universe, bar_store=bar_store, db=db, days=320, seed=23)
+
+    # 1) MarketDataDaemon._canonical_daily_end & eod_sync clamp strictly to latest finalized NYSE RTH 16:00 ET
+    md = MarketDataDaemon(
+        EnvSettings(agy_data_dir=data_dir, agy_config_dir=cfg_dir),
+        data_dir,
+        cfg_dir,
+        db=db,
+        bar_store=bar_store,
+        network_check_fn=lambda: True,
+    )
+    sun_night = datetime(2026, 12, 6, 22, 30, tzinfo=NY_TZ).astimezone(UTC)
+    mon_night = datetime(2026, 12, 7, 22, 30, tzinfo=NY_TZ).astimezone(UTC)
+    tue_early = datetime(2026, 12, 8, 1, 40, tzinfo=NY_TZ).astimezone(UTC)
+    fri_close_expected = datetime(2026, 12, 4, 16, 0, tzinfo=NY_TZ).astimezone(UTC)
+    mon_close_expected = datetime(2026, 12, 7, 16, 0, tzinfo=NY_TZ).astimezone(UTC)
+    assert md._canonical_daily_end(sun_night) == fri_close_expected
+    assert md._canonical_daily_end(mon_night) == mon_close_expected
+    assert md._canonical_daily_end(tue_early) == mon_close_expected
+
+    stub_prov = _StubMarketProvider({})
+    md._market_provider = stub_prov
+    md._boot_backfill_done = True
+    md.run_once(now_utc=mon_night)
+    assert stub_prov.calls
+    assert stub_prov.calls[-1][2] == mon_close_expected
+
+    # 2) TraderDaemon overnight HWM & kill-switch gating + reconciled order failure alerting
+    webhook = "https://discord.com/api/webhooks/123456789012345678/webhook_235_tok"
+    route = respx.post(webhook).mock(return_value=httpx.Response(204))
+    settings = EnvSettings(
+        alpaca_api_key="paper-key",
+        alpaca_secret_key="paper-secret",
+        alpaca_paper=True,
+        nlp_backend="lexicon",
+        agy_data_dir=data_dir,
+        agy_config_dir=cfg_dir,
+        discord_webhook_url=webhook,
+    )
+    rth_snap_ts = datetime(2026, 12, 7, 15, 55, tzinfo=NY_TZ).astimezone(UTC)
+    overnight_snap_ts = datetime(2026, 12, 8, 1, 0, tzinfo=NY_TZ).astimezone(UTC)
+    db.insert_portfolio_snapshot(
+        timestamp=rth_snap_ts,
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=150_000.0,
+        gross_exposure=0.5,
+        net_exposure=0.5,
+        daily_pnl_pct=0.0,
+        drawdown_pct=0.0,
+        high_water_mark=100_000.0,
+        spy_close=720.0,
+        ew50_index=100.0,
+    )
+    db.insert_portfolio_snapshot(
+        timestamp=overnight_snap_ts,
+        equity=115_000.0,
+        cash=50_000.0,
+        buying_power=165_000.0,
+        gross_exposure=0.5,
+        net_exposure=0.5,
+        daily_pnl_pct=0.15,
+        drawdown_pct=0.0,
+        high_water_mark=100_000.0,
+        spy_close=720.0,
+        ew50_index=100.0,
+    )
+
+    tc = _FakeTradingClient()
+    tc.clock_open = False
+    tc.account = _FakeAccount(equity="125000.00", last_equity="100000.00")
+    broker = AlpacaBroker(
+        settings,
+        db,
+        trading_client=tc,
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=lambda _: None,
+        now_fn=lambda: tue_early,
+    )
+    daemon = TraderDaemon(
+        settings,
+        data_dir,
+        cfg_dir,
+        db=db,
+        bar_store=bar_store,
+        broker=broker,
+        network_check_fn=lambda: True,
+    )
+    daemon.startup(now_utc=tue_early)
+    # Seeded HWM from DB/boot must NOT ratchet to overnight equity ($115k/$125k) when market_open=False!
+    assert daemon._high_water_mark == pytest.approx(100_000.0)
+
+    # Overnight -15% air-pocket must NOT auto-pause ControlPlane or trigger kill-switch alert
+    tc.account = _FakeAccount(equity="85000.00", last_equity="100000.00")
+    res_night_drop = daemon.run_once(now_utc=tue_early + timedelta(minutes=6))
+    assert daemon._high_water_mark == pytest.approx(100_000.0)
+    assert res_night_drop["paused"] is False
+    assert db.get_control_dials().pause_new_entries is False
+    assert route.call_count == 0
+
+    # Open order transitioning to rejected during reconcile emits execution_errors alert & degrades heartbeat
+    rej_cid = build_client_order_id("2026-12-07", "1540", "AAPL", OrderSide.buy, leg="p2m0")
+    db.upsert_live_order(
+        client_order_id=rej_cid,
+        broker_order_id="brk-rej-recon",
+        run_id="r-recon",
+        symbol="AAPL",
+        side="buy",
+        order_type="limit",
+        qty=5.0,
+        limit_price=200.0,
+        status="new",
+        reference_price=200.0,
+        is_risk_reducing=False,
+        submitted_at=rth_snap_ts,
+        updated_at=rth_snap_ts,
+    )
+    tc.orders_by_cid[rej_cid] = _FakeOrder(
+        id="brk-rej-recon",
+        client_order_id=rej_cid,
+        symbol="AAPL",
+        side="buy",
+        order_type="limit",
+        qty="5",
+        status="rejected",
+        filled_qty="0",
+    )
+    tc.orders_by_id["brk-rej-recon"] = tc.orders_by_cid[rej_cid]
+    res_recon_fail = daemon.run_once(now_utc=tue_early + timedelta(minutes=12))
+    assert res_recon_fail["execution_health"] == "degraded"
+    assert res_recon_fail["status"] == "degraded"
+    assert route.call_count == 1
+    assert "reconciled_order_failed" in json.dumps(json.loads(route.calls[0].request.content.decode("utf-8")))
+
+    # Re-check RTH open: -15% drop DOES trip kill-switch once market_open=True!
+    ControlPlane(db).set_pause(False, actor="test", reason="ensure unpaused", now=tue_early)
+    rth_open = datetime(2026, 12, 8, 9, 31, tzinfo=NY_TZ).astimezone(UTC)
+    tc.clock_open = True
+    res_rth_ks = daemon.run_once(now_utc=rth_open)
+    assert res_rth_ks["paused"] is True
+    assert db.get_control_dials().pause_new_entries is True
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_trader_startup_recon_alerts_and_cross_tick_open_swstp_defers_rebalance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cold-boot reconcile failure degrades boot heartbeat/alerts and cross-tick open :swstp: defers rebalance."""
+    monkeypatch.setenv("NLP_BACKEND", "lexicon")
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("DISCORD_ALERT_WEBHOOK_URL", raising=False)
+
+    data_dir = tmp_path / "data_boot_swstp"
+    cfg_dir = tmp_path / "cfg_boot_swstp"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    raw_strat = yaml.safe_load((REPO_CONFIG_DIR / "strategy.yaml").read_text(encoding="utf-8"))
+    raw_strat["strategy"]["rebalance_checkpoints_et"] = ["15:40"]
+    (cfg_dir / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+    shutil.copy2(REPO_CONFIG_DIR / "universe.yaml", cfg_dir / "universe.yaml")
+
+    db = StateDB(data_dir / "state.db")
+    bar_store = ParquetBarStore(data_dir / "parquet")
+    universe = load_universe(cfg_dir)
+    generate_synthetic_dataset(universe=universe, bar_store=bar_store, db=db, days=320, seed=31)
+    from agy_trader.cli.main import _score_unscored_news
+
+    _score_unscored_news(db, LexiconSentimentScorer())
+
+    spy_df = bar_store.load_bars("SPY", "1d")
+    last_bar_date = ensure_utc(spy_df["timestamp"].iloc[-1].to_pydatetime()).date()
+    win_start = datetime(last_bar_date.year, last_bar_date.month, last_bar_date.day, 20, 42, tzinfo=UTC)
+
+    webhook = "https://discord.com/api/webhooks/123456789012345678/boot_alert_tok"
+    route = respx.post(webhook).mock(return_value=httpx.Response(204))
+    settings = EnvSettings(
+        alpaca_api_key="paper-key",
+        alpaca_secret_key="paper-secret",
+        alpaca_paper=True,
+        nlp_backend="lexicon",
+        agy_data_dir=data_dir,
+        agy_config_dir=cfg_dir,
+        discord_webhook_url=webhook,
+    )
+
+    # Seed open order that becomes rejected before TraderDaemon.startup() reconciles on boot
+    boot_rej_cid = build_client_order_id(
+        last_bar_date.isoformat(), "1540", "AAPL", OrderSide.buy, leg="p2m0"
+    )
+    db.upsert_live_order(
+        client_order_id=boot_rej_cid,
+        broker_order_id="brk-boot-rej",
+        run_id="r-boot-prev",
+        symbol="AAPL",
+        side="buy",
+        order_type="limit",
+        qty=5.0,
+        limit_price=200.0,
+        status="new",
+        reference_price=200.0,
+        is_risk_reducing=False,
+        submitted_at=win_start - timedelta(minutes=10),
+        updated_at=win_start - timedelta(minutes=10),
+    )
+
+    tc = _FakeTradingClient()
+    tc.clock_open = True
+    tc.orders_by_cid[boot_rej_cid] = _FakeOrder(
+        id="brk-boot-rej",
+        client_order_id=boot_rej_cid,
+        symbol="AAPL",
+        side="buy",
+        order_type="limit",
+        qty="5",
+        status="rejected",
+        filled_qty="0",
+    )
+    tc.orders_by_id["brk-boot-rej"] = tc.orders_by_cid[boot_rej_cid]
+
+    broker = AlpacaBroker(
+        settings,
+        db,
+        trading_client=tc,
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=lambda _: None,
+        now_fn=lambda: win_start,
+    )
+    daemon = TraderDaemon(
+        settings,
+        data_dir,
+        cfg_dir,
+        db=db,
+        bar_store=bar_store,
+        broker=broker,
+        network_check_fn=lambda: True,
+    )
+    daemon.startup(now_utc=win_start)
+
+    hb = db.get_daemon_heartbeats()["trader"]
+    assert hb["status"] == "degraded"
+    assert hb["details"]["execution_health"] == "degraded"
+    assert hb["details"]["failed_orders"]
+    assert route.call_count == 1
+    assert "reconciled_order_failed" in json.dumps(
+        json.loads(route.calls[0].request.content.decode("utf-8"))
+    )
+
+    # Cross-tick open :swstp: order in open_orders must defer scheduled rebalance even when mark is above stop
+    swstp_cid = build_client_order_id(
+        last_bar_date.isoformat(), "swstp", "MINI", OrderSide.sell, leg="swabc123"
+    )
+    open_sw = _FakeOrder(
+        id="brk-open-swstp",
+        client_order_id=swstp_cid,
+        symbol="MINI",
+        side="sell",
+        order_type="market",
+        qty="0.45",
+        status="new",
+    )
+    tc.positions = [_FakePosition("MINI", "0.45", "500.00", "510.00", "4.50", side="long")]
+    tc.orders_by_id[open_sw.id] = open_sw
+    tc.orders_by_cid[swstp_cid] = open_sw
+    db.replace_live_positions(
+        [
+            {
+                "symbol": "MINI",
+                "qty": 0.45,
+                "avg_entry_price": 500.0,
+                "market_price": 510.0,
+                "unrealized_pnl": 4.5,
+                "stop_order_id": "software",
+                "stop_price": 475.0,
+                "updated_at": win_start,
+            }
+        ]
+    )
+    daemon._snapshot_client = types.SimpleNamespace(
+        get_stock_snapshot=lambda req: {
+            s: types.SimpleNamespace(
+                latest_trade=types.SimpleNamespace(price=510.0, timestamp=win_start),
+                latest_quote=None,
+                minute_bar=None,
+                daily_bar=None,
+            )
+            for s in (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else req.symbol_or_symbols
+            )
+        }
+    )
+    res_defer = daemon.run_once(now_utc=win_start)
+    assert res_defer["rebalance_ran"] is False
+
+
