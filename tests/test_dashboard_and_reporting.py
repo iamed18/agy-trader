@@ -1492,3 +1492,61 @@ def test_daily_summary_includes_failed_stop_orders_without_affecting_fills(
     assert daily["todays_failed_orders"][0]["order_type"] == "stop"
     assert "GTC stop" in (daily["todays_failed_orders"][0]["error_message"] or "")
 
+
+def test_readiness_ignores_self_healed_corporate_action_rebackfill_but_alerts_on_failed_rebackfill(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data_ca_ready"
+    now = datetime(2025, 12, 31, 21, 15, tzinfo=UTC)
+    db = _seed_operational_state(data_dir, now_utc=now)
+
+    # Both new corporate_action_rebackfill event and legacy error event with rebackfilled=True stay READY
+    db.record_daemon_event(
+        "market-data",
+        "corporate_action_rebackfill",
+        {
+            "kind": "corporate_action_mismatch",
+            "symbol": "BLK",
+            "error": "Overlapping close mismatch",
+            "rebackfilled": True,
+            "rebackfilled_rows": 387,
+        },
+        timestamp=now - timedelta(minutes=10),
+    )
+    db.record_daemon_event(
+        "market-data",
+        "error",
+        {
+            "kind": "corporate_action_mismatch",
+            "symbol": "ROST",
+            "error": "Overlapping close mismatch",
+            "rebackfilled": True,
+            "rebackfilled_rows": 387,
+        },
+        timestamp=now - timedelta(minutes=9),
+    )
+    ready_ok = build_readiness_report(data_dir, REPO_CONFIG_DIR, now_utc=now)
+    assert ready_ok["status"] == "READY", ready_ok["issues"]
+    assert ready_ok["summary"]["daemon_errors_24h"] == 0
+
+    # Failed rebackfill (rebackfilled=False) MUST still mark readiness CRITICAL
+    db.record_daemon_event(
+        "market-data",
+        "error",
+        {
+            "kind": "corporate_action_mismatch",
+            "symbol": "SPY",
+            "error": "Overlapping close mismatch",
+            "rebackfilled": False,
+            "rebackfilled_rows": 0,
+            "rebackfill_error": "short_refetch:10<300",
+        },
+        timestamp=now - timedelta(minutes=5),
+    )
+    ready_crit = build_readiness_report(data_dir, REPO_CONFIG_DIR, now_utc=now)
+    assert ready_crit["status"] == "CRITICAL"
+    assert ready_crit["summary"]["daemon_errors_24h"] == 1
+    err_chk = next(c for c in ready_crit["checks"] if c["name"] == "daemon_errors_24h")
+    assert err_chk["severity"] == "critical"
+
+

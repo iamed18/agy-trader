@@ -701,7 +701,11 @@ def build_readiness_report(
         ):
             return False
         if ev_type == "error":
-            return True
+            return not (
+                isinstance(det, Mapping)
+                and det.get("kind") == "corporate_action_mismatch"
+                and det.get("rebackfilled") is True
+            )
         if ev_type == "execution_alert":
             return True
         if ev_type == "software_stop":

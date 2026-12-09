@@ -278,7 +278,7 @@ class MarketDataDaemon(DaemonRunner):
                         rows=rebackfilled_rows,
                     )
                 else:
-                    logger.warning(
+                    logger.error(
                         "corporate_action_rebackfill_failed",
                         symbol=sym,
                         error=rebackfill_err,
@@ -294,7 +294,7 @@ class MarketDataDaemon(DaemonRunner):
                     event_details["rebackfill_error"] = rebackfill_err
                 self.db.record_daemon_event(
                     self.daemon_name,
-                    "error",
+                    "corporate_action_rebackfill" if rebackfilled else "error",
                     event_details,
                     timestamp=now_utc,
                 )

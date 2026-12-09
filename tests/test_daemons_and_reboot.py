@@ -470,11 +470,14 @@ def test_market_data_daemon_boot_gapfill_eod_and_corporate_action(tmp_path: Path
     eod_res = daemon.run_once(now_utc=eod_dt)
     assert eod_res["eod_ran"] is True
     assert eod_res["alerts_count"] == 1
-    errs = db.get_daemon_events(daemon_name="market-data", event_type="error")
-    ca_errs = [e for e in errs if e["details"].get("kind") == "corporate_action_mismatch"]
-    assert ca_errs
-    assert ca_errs[-1]["details"].get("rebackfilled") is True
-    assert ca_errs[-1]["details"].get("rebackfilled_rows") == len(bad_spy)
+    assert db.get_daemon_events(daemon_name="market-data", event_type="error") == []
+    rebackfills = db.get_daemon_events(
+        daemon_name="market-data", event_type="corporate_action_rebackfill"
+    )
+    ca_rebackfills = [e for e in rebackfills if e["details"].get("kind") == "corporate_action_mismatch"]
+    assert ca_rebackfills
+    assert ca_rebackfills[-1]["details"].get("rebackfilled") is True
+    assert ca_rebackfills[-1]["details"].get("rebackfilled_rows") == len(bad_spy)
     # Verify SPY was atomically replaced with the adjusted bars
     reloaded_spy = bar_store.load_bars("SPY", "1d")
     assert len(reloaded_spy) == len(bad_spy)
@@ -486,7 +489,7 @@ def test_market_data_daemon_boot_gapfill_eod_and_corporate_action(tmp_path: Path
     assert spy_refetch_calls
     assert (spy_refetch_calls[-1][2] - spy_refetch_calls[-1][1]).days >= 500
 
-    # Short/truncated refetch must NOT overwrite existing history
+    # Short/truncated refetch must NOT overwrite existing history and MUST record an error event
     short_spy = bad_spy.tail(10).copy()
     short_spy["close"] = short_spy["close"] * 0.9
     short_spy["low"] = short_spy["low"] * 0.9
@@ -500,6 +503,11 @@ def test_market_data_daemon_boot_gapfill_eod_and_corporate_action(tmp_path: Path
     assert saved_short == 0
     assert len(alerts_short) == 1
     assert len(bar_store.load_bars("SPY", "1d")) == len(bad_spy)
+    ca_errs = db.get_daemon_events(daemon_name="market-data", event_type="error")
+    assert len(ca_errs) == 1
+    assert ca_errs[0]["details"].get("kind") == "corporate_action_mismatch"
+    assert ca_errs[0]["details"].get("rebackfilled") is False
+    assert "short_refetch" in str(ca_errs[0]["details"].get("rebackfill_error", ""))
 
     # Calling run_once again same session does not re-run EOD sync
     eod_res_2 = daemon.run_once(now_utc=datetime(2026, 11, 20, 21, 20, tzinfo=UTC))
