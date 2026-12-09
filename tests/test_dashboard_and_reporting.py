@@ -1440,6 +1440,10 @@ def test_23_5_overnight_drift_rth_alignment_for_overview_curve_digest_and_chart(
     assert curve[-1]["equity"] == pytest.approx(101_000.0)
     assert curve[-1]["portfolio_index"] == pytest.approx(101.0)
 
+    curve_small = client.get("/api/equity-curve?limit=2").json()["series"]
+    assert len(curve_small) == 2
+    assert curve_small[-1]["equity"] == pytest.approx(101_000.0)
+
 
 def test_daily_summary_includes_failed_stop_orders_without_affecting_fills(
     tmp_path: Path,

@@ -1018,7 +1018,7 @@ def test_cli_reporting_discord_and_dashboard_surface_blackout(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     data_dir = tmp_path / "data"
-    now = datetime(2026, 11, 20, 14, 0, tzinfo=UTC)
+    now = datetime.now(UTC).replace(microsecond=0)
     db = StateDB(data_dir / "state.db")
     bar_store = ParquetBarStore(data_dir / "parquet")
     universe = load_universe(REPO_CONFIG_DIR)

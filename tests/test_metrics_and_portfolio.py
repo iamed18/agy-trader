@@ -1200,5 +1200,10 @@ def test_calendar_half_day_closes_cutoffs_and_latest_completed_session() -> None
         datetime(2026, 7, 3, 14, 0, tzinfo=NY_TZ).astimezone(UTC)
     ) == date(2026, 7, 2)
 
+    # NYSE Rule 7.2 New Year's observance: Saturday Jan 1 is NOT observed on Friday Dec 31
+    assert is_nyse_trading_day(date(2021, 12, 31)) is True
+    assert is_nyse_trading_day(date(2027, 12, 31)) is True
+    assert is_nyse_trading_day(date(2023, 1, 2)) is False
+
 
 

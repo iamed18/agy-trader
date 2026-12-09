@@ -402,7 +402,8 @@ def create_dashboard_app(
         if db is None:
             return {"count": 0, "series": []}
         first = db.get_first_portfolio_snapshot()
-        snaps = db.get_portfolio_snapshots(limit=limit)
+        fetch_limit = min(5000, max(limit * 3, 250))
+        snaps = db.get_portfolio_snapshots(limit=fetch_limit)
         if not snaps:
             return {"count": 0, "series": []}
 
@@ -412,7 +413,7 @@ def create_dashboard_app(
             if (ts := _parse_iso_utc(str(s.get("timestamp", "")))) is not None
             and is_nyse_rth_timestamp(ts)
         ]
-        plot_snaps = rth_snaps if len(rth_snaps) >= 2 else snaps
+        plot_snaps = rth_snaps[-limit:] if len(rth_snaps) >= 2 else snaps[-limit:]
 
         bars_1d_dir = resolved_data / "parquet" / "bars_1d"
         bar_store = ParquetBarStore(resolved_data / "parquet") if bars_1d_dir.exists() else None

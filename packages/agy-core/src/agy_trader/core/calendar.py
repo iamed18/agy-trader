@@ -15,12 +15,13 @@ from pandas.tseries.holiday import (
     USPresidentsDay,
     USThanksgivingDay,
     nearest_workday,
+    sunday_to_monday,
 )
 
 
 class _NYSEHolidayCalendar(AbstractHolidayCalendar):
     rules: ClassVar[list[Any]] = [
-        Holiday("NewYearsDay", month=1, day=1, observance=nearest_workday),
+        Holiday("NewYearsDay", month=1, day=1, observance=sunday_to_monday),
         USMartinLutherKingJr,
         USPresidentsDay,
         GoodFriday,

@@ -1721,25 +1721,6 @@ class AlpacaBroker:
                     is_risk_reducing=rec.is_risk_reducing,
                     error=fail_err,
                 )
-            elif (
-                rec.status in {"canceled", "expired", "done_for_day"}
-                and rec.filled_qty < rec.requested_qty - 1e-6
-            ):
-                inc_err = (
-                    f"{rec.symbol}: order {rec.client_order_id} ended in {rec.status} "
-                    f"({rec.filled_qty:.6g}/{rec.requested_qty:.6g})"
-                )
-                errors.append(inc_err)
-                self._log_order_failure(
-                    symbol=rec.symbol,
-                    side=rec.side,
-                    client_order_id=rec.client_order_id,
-                    status=rec.status,
-                    requested_qty=rec.requested_qty,
-                    filled_qty=rec.filled_qty,
-                    is_risk_reducing=rec.is_risk_reducing,
-                    error=inc_err,
-                )
 
         if blackout.halted:
             halt_err = f"BLACKOUT_PERIOD halt active ({blackout.halt_reason}); all orders blocked"
