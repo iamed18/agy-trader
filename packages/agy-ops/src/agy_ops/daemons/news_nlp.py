@@ -44,6 +44,8 @@ class NewsNlpDaemon(DaemonRunner):
         scorer: SentimentScorer | None = None,
         network_check_fn: Callable[[], bool] | None = None,
         poll_interval_seconds: float = 900.0,
+        archive_heartbeat_interval_seconds: float = 1800.0,
+        archive_batch_interval_seconds: float = 43200.0,
         score_batch_size: int = 64,
         max_network_wait_seconds: float = 120.0,
         stop_event: threading.Event | None = None,
@@ -60,6 +62,8 @@ class NewsNlpDaemon(DaemonRunner):
             stop_event=stop_event,
             sleep_fn=sleep_fn,
         )
+        self.archive_heartbeat_interval_seconds = float(archive_heartbeat_interval_seconds)
+        self.archive_batch_interval_seconds = float(archive_batch_interval_seconds)
         self.score_batch_size = max(1, int(score_batch_size))
         self.max_network_wait_seconds = float(max_network_wait_seconds)
 
@@ -68,8 +72,34 @@ class NewsNlpDaemon(DaemonRunner):
         self._rss_collector = rss_collector
         self._yfinance_collector = yfinance_collector
         self._scorer = scorer
+        self._owns_scorer: bool = scorer is None
         self._network_check_fn = network_check_fn
         self._last_poll_utc: str | None = None
+        self._last_ingest_at: datetime | None = None
+        self._archive_mode: bool = False
+
+    def _load_app_config(self) -> AppConfig:
+        try:
+            return load_app_config(self.config_dir)
+        except (FileNotFoundError, OSError, ValueError, TypeError, yaml.YAMLError):
+            return AppConfig()
+
+    def _expected_scorer_model(self) -> str:
+        if self._scorer is not None:
+            return self._scorer.model_name
+        return "ProsusAI/finbert" if self.settings.nlp_backend == "finbert" else "lexicon-v1"
+
+    def get_sleep_seconds(self, now_utc: datetime | None = None) -> float:
+        if not self._archive_mode:
+            return self.poll_interval_seconds
+        if self._last_ingest_at is None:
+            return self.archive_heartbeat_interval_seconds
+        ref = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        remaining = max(
+            1.0,
+            self.archive_batch_interval_seconds - (ref - self._last_ingest_at).total_seconds(),
+        )
+        return min(self.archive_heartbeat_interval_seconds, remaining)
 
     def _get_scorer(self) -> SentimentScorer:
         if self._scorer is None:
@@ -100,11 +130,17 @@ class NewsNlpDaemon(DaemonRunner):
             stop_event=self.stop_event,
             sleep_fn=self._sleep_fn,
         )
-        scorer = self._get_scorer()
-        unscored = self.db.count_unscored_news(scorer_model=scorer.model_name)
+        app_cfg = self._load_app_config()
+        self._archive_mode = app_cfg.strategy.w_news_sentiment <= 0.0
+        if self._archive_mode:
+            model_name = self._expected_scorer_model()
+        else:
+            model_name = self._get_scorer().model_name
+        unscored = self.db.count_unscored_news(scorer_model=model_name)
         boot_details = {
             "network_ok": net_ok,
-            "scorer_model": scorer.model_name,
+            "archive_mode": self._archive_mode,
+            "scorer_model": model_name,
             "unscored_remaining": unscored,
         }
         self.db.record_daemon_event(
@@ -137,12 +173,39 @@ class NewsNlpDaemon(DaemonRunner):
                 break
         return total_scored
 
-    def run_once(self, now_utc: datetime | None = None) -> dict[str, Any]:
+    def run_once(
+        self, now_utc: datetime | None = None, *, force_ingest: bool = False
+    ) -> dict[str, Any]:
         now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
-        try:
-            app_cfg = load_app_config(self.config_dir)
-        except (FileNotFoundError, OSError, ValueError, TypeError, yaml.YAMLError):
-            app_cfg = AppConfig()
+        app_cfg = self._load_app_config()
+        self._archive_mode = app_cfg.strategy.w_news_sentiment <= 0.0
+        due_for_ingest = (
+            force_ingest
+            or (not self._archive_mode)
+            or (self._last_ingest_at is None)
+            or ((now - self._last_ingest_at).total_seconds() >= self.archive_batch_interval_seconds)
+        )
+        if not due_for_ingest:
+            model_name = self._expected_scorer_model()
+            unscored_remaining = self.db.count_unscored_news(scorer_model=model_name)
+            idle_details: dict[str, Any] = {
+                "mode": "archive_idle",
+                "archive_mode": True,
+                "ingest_ran": False,
+                "last_poll_utc": self._last_poll_utc,
+                "scorer_model": model_name,
+                "articles_saved": 0,
+                "alpaca_saved": 0,
+                "finnhub_saved": 0,
+                "rss_saved": 0,
+                "yfinance_saved": 0,
+                "articles_scored": 0,
+                "unscored_remaining": unscored_remaining,
+                "poll_errors": [],
+            }
+            self.write_heartbeat("healthy", idle_details, now_utc=now)
+            return {"status": "healthy", **idle_details}
+
         universe = load_universe(self.config_dir)
         all_symbols = [u.symbol for u in universe]
         equity_symbols = [u.symbol for u in universe if u.asset_type == AssetType.equity]
@@ -253,16 +316,33 @@ class NewsNlpDaemon(DaemonRunner):
         finally:
             http_client.close()
 
-        scorer = self._get_scorer()
-        scored_count = self._score_pending_batches(scorer)
-        unscored_remaining = self.db.count_unscored_news(scorer_model=scorer.model_name)
+        model_name = self._expected_scorer_model()
+        scored_count = 0
+        if not self._archive_mode or self.db.count_unscored_news(scorer_model=model_name) > 0:
+            scorer: SentimentScorer | None = None
+            try:
+                scorer = self._get_scorer()
+                model_name = scorer.model_name
+                scored_count = self._score_pending_batches(scorer)
+            finally:
+                scorer = None
+                if self._archive_mode and self._owns_scorer and self._scorer is not None:
+                    self._scorer = None
+                    release_memory()
+
+        unscored_remaining = self.db.count_unscored_news(scorer_model=model_name)
+        if len(poll_errors) < 4:
+            self._last_ingest_at = now
         self._last_poll_utc = now.isoformat()
 
         total_saved = alpaca_saved + finnhub_saved + rss_saved + yf_saved
         hb_status = "healthy" if len(poll_errors) < 4 else "degraded"
         details: dict[str, Any] = {
+            "mode": "archive_batch" if self._archive_mode else "active",
+            "archive_mode": self._archive_mode,
+            "ingest_ran": True,
             "last_poll_utc": self._last_poll_utc,
-            "scorer_model": scorer.model_name,
+            "scorer_model": model_name,
             "articles_saved": total_saved,
             "alpaca_saved": alpaca_saved,
             "finnhub_saved": finnhub_saved,

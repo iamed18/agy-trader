@@ -717,7 +717,7 @@ def test_trader_daemon_reconcile_stop_repair_crash_idempotency_and_kill_switch(
     submits_before_second_tick = len(tc.submitted_requests)
     res2 = daemon2.run_once(now_utc=rebal_now + timedelta(minutes=2))
     assert res2["rebalance_ran"] is False
-    assert res2["snapshot_recorded"] is False  # bounded 5-min snapshot cadence!
+    assert res2["snapshot_recorded"] is False  # bounded 30-min snapshot cadence!
     assert len(tc.submitted_requests) == submits_before_second_tick
 
     # Trigger daily-loss kill-switch past live daily_loss_halt_pct -> auto-pauses ControlPlane!
@@ -727,7 +727,10 @@ def test_trader_daemon_reconcile_stop_repair_crash_idempotency_and_kill_switch(
     res_ks = daemon2.run_once(now_utc=rebal_now + timedelta(minutes=6))
     assert res_ks["paused"] is True
     assert db.get_control_dials().pause_new_entries is True
-    assert res_ks["snapshot_recorded"] is True  # >5 min elapsed
+    assert res_ks["snapshot_recorded"] is False  # < 30 min elapsed outside closing window
+
+    res_snap = daemon2.run_once(now_utc=rebal_now + timedelta(minutes=31))
+    assert res_snap["snapshot_recorded"] is True  # >30 min elapsed
 
     # Clean shutdown closes broker via broker.close()
     close_calls = 0
@@ -2264,5 +2267,445 @@ def test_trader_startup_recon_alerts_and_cross_tick_open_swstp_defers_rebalance(
     )
     res_defer = daemon.run_once(now_utc=win_start)
     assert res_defer["rebalance_ran"] is False
+
+
+def test_trader_daemon_sleep_clamping_closing_snapshot_and_offhours_carryforward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify TraderDaemon closed-hours sleep clamping, closing-window snapshots, and zero-network off-hours snapshots."""
+    from agy_ops.daemons.common import NY_TZ
+
+    data_dir = tmp_path / "data"
+    db = StateDB(data_dir / "state.db")
+    bar_store = ParquetBarStore(data_dir / "parquet")
+    universe = load_universe(REPO_CONFIG_DIR)
+    generate_synthetic_dataset(universe=universe, bar_store=bar_store, db=db, days=120, seed=11)
+
+    spy_df = bar_store.load_bars("SPY", "1d")
+    last_ts = ensure_utc(spy_df["timestamp"].iloc[-1].to_pydatetime())
+    for sym in ("SPMO", "QMOM"):
+        bar_store.save_bars(
+            sym,
+            _make_daily_bars(sym, 30, last_ts, base_price=75.0),
+            timeframe="1d",
+            allow_overwrite=True,
+        )
+
+    tc = _FakeTradingClient()
+    snap_calls = 0
+
+    class _CountingSnapClient:
+        def get_stock_snapshot(self, req: Any) -> dict[str, Any]:
+            nonlocal snap_calls
+            snap_calls += 1
+            syms = req.symbol_or_symbols
+            if isinstance(syms, str):
+                syms = [syms]
+            return {
+                s: types.SimpleNamespace(
+                    latest_trade=types.SimpleNamespace(price=123.45, timestamp=datetime.now(UTC)),
+                    latest_quote=None,
+                    minute_bar=None,
+                    daily_bar=None,
+                )
+                for s in syms
+            }
+
+    yf_calls = 0
+
+    def _fail_if_offhours_yf(symbol: str) -> float | None:
+        nonlocal yf_calls
+        yf_calls += 1
+        return 222.22 if symbol == "SPMO" else 333.33
+
+    monkeypatch.setattr("agy_ops.daemons.trader.fetch_yfinance_latest_mark", _fail_if_offhours_yf)
+
+    settings = EnvSettings(
+        alpaca_api_key="paper-key",
+        alpaca_secret_key="paper-secret",
+        alpaca_paper=True,
+        nlp_backend="lexicon",
+        agy_data_dir=data_dir,
+        agy_config_dir=REPO_CONFIG_DIR,
+    )
+    broker = AlpacaBroker(
+        settings,
+        db,
+        trading_client=tc,
+        quote_client=_FakeQuoteClient({}),
+        limit_timeout_seconds=0.0,
+        poll_interval_seconds=0.0,
+        sleep_fn=lambda _: None,
+    )
+    daemon = TraderDaemon(
+        settings,
+        data_dir,
+        REPO_CONFIG_DIR,
+        db=db,
+        bar_store=bar_store,
+        broker=broker,
+        snapshot_client=_CountingSnapClient(),
+        network_check_fn=lambda: True,
+    )
+    assert daemon.poll_interval_open_seconds == 30.0
+    assert daemon.poll_interval_closed_seconds == 1800.0
+    assert daemon.snapshot_interval_open_seconds == 1800.0
+    assert daemon.snapshot_interval_closed_seconds == 3600.0
+
+    # 1) Sleep clamping: RTH=30s, far closed=1800s, near 09:30 ET open clamps to secs_to_open
+    tc.clock_open = True
+    assert daemon.get_sleep_seconds(datetime(2026, 12, 7, 15, 0, tzinfo=UTC)) == pytest.approx(30.0)
+    tc.clock_open = False
+    assert daemon.get_sleep_seconds(datetime(2026, 12, 7, 12, 0, tzinfo=UTC)) == pytest.approx(1800.0)
+    near_open = datetime(2026, 12, 7, 9, 25, tzinfo=NY_TZ).astimezone(UTC)
+    assert daemon.get_sleep_seconds(near_open) == pytest.approx(300.0)
+
+    # 2) Closing-window snapshot guarantee: regular close (15:56 ET) triggers even < 30m after prior snap
+    # Mark rebalance checkpoints completed so closing-window snapshot is tested independently of rebalance
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {"session_date": "2026-12-07", "checkpoint": "15:40", "status": "completed"},
+        timestamp=datetime(2026, 12, 7, 20, 41, tzinfo=UTC),
+    )
+    db.record_daemon_event(
+        "trader",
+        "rebalance",
+        {"session_date": "2026-11-27", "checkpoint": "12:40", "status": "completed"},
+        timestamp=datetime(2026, 11, 27, 17, 41, tzinfo=UTC),
+    )
+    tc.clock_open = True
+    reg_mid = datetime(2026, 12, 7, 15, 45, tzinfo=NY_TZ).astimezone(UTC)
+    daemon._last_snapshot_at = reg_mid - timedelta(minutes=10)
+    # 15:45 ET is outside 5m closing window and < 30m -> no snapshot
+    tc.get_clock = lambda: types.SimpleNamespace(is_open=True, next_close=None)  # type: ignore[method-assign]
+    res_before_close_win = daemon.run_once(now_utc=reg_mid)
+    assert res_before_close_win["rebalance_ran"] is False
+    assert res_before_close_win["snapshot_recorded"] is False
+
+    reg_close_win = datetime(2026, 12, 7, 15, 56, tzinfo=NY_TZ).astimezone(UTC)
+    # 21m after _last_snapshot_at (>300s) inside [15:55, 16:00) -> forces snapshot!
+    res_reg_close = daemon.run_once(now_utc=reg_close_win)
+    assert res_reg_close["rebalance_ran"] is False
+    assert res_reg_close["snapshot_recorded"] is True
+    # Running again 2 min later (15:58 ET) does NOT re-trigger within 300s guard
+    res_reg_close_dup = daemon.run_once(now_utc=reg_close_win + timedelta(minutes=2))
+    assert res_reg_close_dup["snapshot_recorded"] is False
+
+    # 3) Half-day closing-window guarantee (Black Friday 2026-11-27 12:56 ET via calendar fallback & next_close)
+    bf_close_utc = datetime(2026, 11, 27, 13, 0, tzinfo=NY_TZ).astimezone(UTC)
+    bf_win = datetime(2026, 11, 27, 12, 56, tzinfo=NY_TZ).astimezone(UTC)
+    daemon._last_snapshot_at = bf_win - timedelta(minutes=10)
+    tc.get_clock = lambda: types.SimpleNamespace(is_open=True, next_close=None)  # type: ignore[method-assign]
+    res_bf_cal = daemon.run_once(now_utc=bf_win)
+    assert res_bf_cal["rebalance_ran"] is False
+    assert res_bf_cal["snapshot_recorded"] is True
+
+    bf_win2 = datetime(2026, 11, 27, 12, 57, tzinfo=NY_TZ).astimezone(UTC)
+    daemon._last_snapshot_at = bf_win2 - timedelta(minutes=10)
+    tc.get_clock = lambda: types.SimpleNamespace(is_open=True, next_close=bf_close_utc)  # type: ignore[method-assign]
+    res_bf_close = daemon.run_once(now_utc=bf_win2)
+    assert res_bf_close["rebalance_ran"] is False
+    assert res_bf_close["snapshot_recorded"] is True
+
+    # 4) Off-hours snapshot: 0 snapshot client calls & 0 yfinance calls; carries forward prior benchmarks
+    snap_calls_before_off = snap_calls
+    yf_calls_before_off = yf_calls
+    tc.get_clock = lambda: types.SimpleNamespace(is_open=False, next_close=None)  # type: ignore[method-assign]
+    tc.account = _FakeAccount(equity="101234.56", cash="51234.56", last_equity="100000.00")
+    off_now = datetime(2026, 12, 7, 20, 0, tzinfo=NY_TZ).astimezone(UTC)
+    daemon._last_snapshot_at = off_now - timedelta(hours=2)
+    res_off = daemon.run_once(now_utc=off_now)
+    assert res_off["snapshot_recorded"] is True
+    assert snap_calls == snap_calls_before_off
+    assert yf_calls == yf_calls_before_off
+    latest_off = db.get_latest_portfolio_snapshot()
+    assert latest_off is not None
+    assert latest_off["equity"] == pytest.approx(101234.56)
+    assert latest_off["spy_close"] == pytest.approx(123.45)
+    assert latest_off["spmo_close"] == pytest.approx(123.45)
+    assert latest_off["qmom_close"] == pytest.approx(123.45)
+    assert latest_off["ew50_index"] is not None
+
+    # When prior snapshot has None benchmark fields, off-hours falls back to Parquet-only (still 0 network calls)
+    db.insert_portfolio_snapshot(
+        timestamp=off_now + timedelta(minutes=5),
+        equity=101000.0,
+        cash=50000.0,
+        buying_power=100000.0,
+        gross_exposure=0.0,
+        net_exposure=0.0,
+        daily_pnl_pct=0.0,
+        drawdown_pct=0.0,
+        high_water_mark=101000.0,
+        spy_close=None,
+        ew50_index=None,
+        spmo_close=None,
+        qmom_close=None,
+    )
+    daemon._last_snapshot_at = off_now - timedelta(hours=2)
+    res_off_pq = daemon.run_once(now_utc=off_now + timedelta(hours=2))
+    assert res_off_pq["snapshot_recorded"] is True
+    assert snap_calls == snap_calls_before_off
+    assert yf_calls == yf_calls_before_off
+    latest_pq = db.get_latest_portfolio_snapshot()
+    assert latest_pq is not None
+    assert latest_pq["spy_close"] == pytest.approx(float(spy_df["close"].iloc[-1]))
+    assert latest_pq["spmo_close"] == pytest.approx(
+        float(bar_store.load_bars("SPMO", "1d")["close"].iloc[-1])
+    )
+    assert latest_pq["qmom_close"] == pytest.approx(
+        float(bar_store.load_bars("QMOM", "1d")["close"].iloc[-1])
+    )
+
+
+def test_market_data_daemon_no_rth_snapshots_and_eod_sleep_clamping(tmp_path: Path) -> None:
+    """Verify MarketDataDaemon removes RTH snapshot polling and clamps sleep to EOD + 5m."""
+    from agy_ops.daemons.common import NY_TZ
+
+    data_dir = tmp_path / "data"
+    universe = load_universe(REPO_CONFIG_DIR)
+    symbols = [u.symbol for u in universe]
+    boot_dt = datetime(2026, 12, 7, 13, 0, tzinfo=UTC)  # 08:00 EST
+    bars_map = {sym: _make_daily_bars(sym, 310, boot_dt - timedelta(days=1)) for sym in symbols}
+    db = StateDB(data_dir / "state.db")
+    bar_store = ParquetBarStore(data_dir / "parquet")
+
+    snap_calls = 0
+
+    class _NoCallSnapClient:
+        def get_stock_snapshot(self, _req: Any) -> dict[str, Any]:
+            nonlocal snap_calls
+            snap_calls += 1
+            return {}
+
+    tc = _FakeTradingClient()
+    tc.clock_open = True
+    daemon = MarketDataDaemon(
+        EnvSettings(agy_data_dir=data_dir, agy_config_dir=REPO_CONFIG_DIR),
+        data_dir,
+        REPO_CONFIG_DIR,
+        db=db,
+        bar_store=bar_store,
+        market_provider=_StubMarketProvider(bars_map),
+        macro_provider=_StubMacroProvider(),
+        earnings_provider=_StubEarningsProvider(),
+        sec_provider=_StubSecProvider(),
+        etf_holdings_provider=_StubEtfHoldingsProvider(),
+        snapshot_client=_NoCallSnapClient(),
+        trading_client=tc,
+        network_check_fn=lambda: True,
+        min_bars_required=300,
+    )
+    assert daemon.poll_interval_open_seconds == 900.0
+    assert daemon.poll_interval_closed_seconds == 1800.0
+
+    # Before boot backfill done -> clamps to eod_retry_interval_seconds (300s)
+    assert daemon.get_sleep_seconds(boot_dt) == pytest.approx(300.0)
+
+    daemon.startup(now_utc=boot_dt)
+    assert daemon._boot_backfill_done is True
+
+    # RTH run_once makes 0 calls to get_stock_snapshot and omits dead snapshot keys
+    rth_now = datetime(2026, 12, 7, 11, 0, tzinfo=NY_TZ).astimezone(UTC)
+    rth_res = daemon.run_once(now_utc=rth_now)
+    assert rth_res["status"] == "healthy"
+    assert snap_calls == 0
+    assert "snapshots_count" not in rth_res
+    assert "latest_snapshot_at" not in rth_res
+    assert daemon.get_sleep_seconds(rth_now) == pytest.approx(900.0)
+
+    # Approaching EOD ready (15:56 ET -> 9 min to 16:05 ET = 540s < 900s)
+    pre_eod = datetime(2026, 12, 7, 15, 56, tzinfo=NY_TZ).astimezone(UTC)
+    assert daemon.get_sleep_seconds(pre_eod) == pytest.approx(540.0)
+
+    # Half-day Black Friday approaching EOD ready (12:55 ET -> 10 min to 13:05 ET = 600s < 900s)
+    bf_pre_eod = datetime(2026, 11, 27, 12, 55, tzinfo=NY_TZ).astimezone(UTC)
+    assert daemon.get_sleep_seconds(bf_pre_eod) == pytest.approx(600.0)
+
+    # Past 16:05 ET when EOD not yet done -> retries at 300s
+    tc.clock_open = False
+    post_eod = datetime(2026, 12, 7, 16, 6, tzinfo=NY_TZ).astimezone(UTC)
+    assert daemon.get_sleep_seconds(post_eod) == pytest.approx(300.0)
+
+    # Once EOD succeeds for session -> returns closed base 1800s
+    eod_res = daemon.run_once(now_utc=post_eod)
+    assert eod_res["eod_ran"] is True
+    assert daemon.get_sleep_seconds(post_eod + timedelta(minutes=1)) == pytest.approx(1800.0)
+
+    # Weekend -> closed base 1800s
+    sat_dt = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+    assert daemon.get_sleep_seconds(sat_dt) == pytest.approx(1800.0)
+
+
+def test_news_nlp_daemon_archive_batch_mode_and_active_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify NewsNlpDaemon 12h archive batching/scorer unloading vs 900s active polling."""
+    from agy_ops.reporting.digests import _expected_heartbeat_max_age
+
+    # Heartbeat thresholds aligned with new daemon intervals
+    assert _expected_heartbeat_max_age("news-nlp", market_open=True) == 2400.0
+    assert _expected_heartbeat_max_age("news-nlp", market_open=False) == 2400.0
+    assert _expected_heartbeat_max_age("trader", market_open=True) == 180.0
+    assert _expected_heartbeat_max_age("trader", market_open=False) == 2400.0
+    assert _expected_heartbeat_max_age("market-data", market_open=True) == 1500.0
+    assert _expected_heartbeat_max_age("market-data", market_open=False) == 2400.0
+
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_CONFIG_DIR / "universe.yaml", cfg_dir / "universe.yaml")
+    raw_strat = yaml.safe_load((REPO_CONFIG_DIR / "strategy.yaml").read_text(encoding="utf-8"))
+    raw_strat["strategy"]["w_news_sentiment"] = 0.0
+    (cfg_dir / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+
+    db = StateDB(data_dir / "state.db")
+    scorer_creations = 0
+
+    def _fake_create_scorer(_backend: str) -> LexiconSentimentScorer:
+        nonlocal scorer_creations
+        scorer_creations += 1
+        return LexiconSentimentScorer()
+
+    monkeypatch.setattr("agy_ops.daemons.news_nlp.create_sentiment_scorer", _fake_create_scorer)
+
+    fetch_calls = 0
+
+    class _CountingNewsProv(NewsProvider):
+        def fetch_news(self, symbols: list[str], start: datetime, end: datetime) -> list[NewsArticle]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return [
+                NewsArticle(
+                    article_id=f"alp:{fetch_calls}",
+                    published_at=end - timedelta(minutes=5),
+                    headline=f"AAPL posts steady revenue #{fetch_calls}",
+                    source="benzinga",
+                    symbols=["AAPL"],
+                )
+            ]
+
+    t0 = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
+    daemon = NewsNlpDaemon(
+        EnvSettings(agy_data_dir=data_dir, agy_config_dir=cfg_dir, nlp_backend="lexicon"),
+        data_dir,
+        cfg_dir,
+        db=db,
+        alpaca_news_provider=_CountingNewsProv(),
+        finnhub_news_provider=_StubNewsProvider([]),
+        rss_collector=list,
+        yfinance_collector=lambda _syms: [],
+        network_check_fn=lambda: True,
+    )
+
+    # 1) Archive mode startup skips eager scorer load
+    daemon.startup(now_utc=t0)
+    assert daemon._archive_mode is True
+    assert daemon._scorer is None
+    assert scorer_creations == 0
+    boot_evs = db.get_daemon_events(daemon_name="news-nlp", event_type="boot", limit=1)
+    assert boot_evs[0]["details"]["archive_mode"] is True
+    assert daemon.get_sleep_seconds(t0) == pytest.approx(1800.0)
+
+    # 2) First cycle runs batch ingest+score, then unloads owned scorer
+    r1 = daemon.run_once(now_utc=t0)
+    assert r1["mode"] == "archive_batch"
+    assert r1["archive_mode"] is True
+    assert r1["ingest_ran"] is True
+    assert r1["articles_saved"] == 1
+    assert r1["articles_scored"] == 1
+    assert fetch_calls == 1
+    assert scorer_creations == 1
+    assert daemon._scorer is None
+
+    # 3) Intermediate cycles within 12h skip HTTP & scoring, sleeping 1800s and clamping near 12h
+    assert daemon.get_sleep_seconds(t0 + timedelta(minutes=30)) == pytest.approx(1800.0)
+    r2 = daemon.run_once(now_utc=t0 + timedelta(minutes=30))
+    assert r2["mode"] == "archive_idle"
+    assert r2["archive_mode"] is True
+    assert r2["ingest_ran"] is False
+    assert r2["articles_saved"] == 0
+    assert fetch_calls == 1
+    assert scorer_creations == 1
+
+    near_12h = t0 + timedelta(hours=11, minutes=50)
+    assert daemon.get_sleep_seconds(near_12h) == pytest.approx(600.0)
+
+    # 4) force_ingest=True overrides archive idle skip
+    r_forced = daemon.run_once(now_utc=t0 + timedelta(hours=1), force_ingest=True)
+    assert r_forced["mode"] == "archive_batch"
+    assert r_forced["ingest_ran"] is True
+    assert fetch_calls == 2
+    assert scorer_creations == 2
+    assert daemon._scorer is None
+
+    # 5) After 12h elapsed from last ingest -> next batch runs
+    r3 = daemon.run_once(now_utc=t0 + timedelta(hours=13))
+    assert r3["mode"] == "archive_batch"
+    assert r3["ingest_ran"] is True
+    assert fetch_calls == 3
+    assert scorer_creations == 3
+    assert daemon._scorer is None
+
+    # 5b) All-4-sources outage in archive mode must NOT advance _last_ingest_at (retries next heartbeat)
+    class _FailingNewsProv(NewsProvider):
+        def fetch_news(self, symbols: list[str], start: datetime, end: datetime) -> list[NewsArticle]:
+            raise OSError("upstream down")
+
+    outage_daemon = NewsNlpDaemon(
+        EnvSettings(agy_data_dir=data_dir, agy_config_dir=cfg_dir, nlp_backend="lexicon"),
+        data_dir,
+        cfg_dir,
+        db=db,
+        alpaca_news_provider=_FailingNewsProv(),
+        finnhub_news_provider=_FailingNewsProv(),
+        rss_collector=lambda: (_ for _ in ()).throw(OSError("rss down")),
+        yfinance_collector=lambda _syms: (_ for _ in ()).throw(OSError("yf down")),
+        network_check_fn=lambda: True,
+    )
+    outage_daemon.startup(now_utc=t0 + timedelta(hours=13, minutes=1))
+    r_fail = outage_daemon.run_once(now_utc=t0 + timedelta(hours=13, minutes=2))
+    assert r_fail["status"] == "degraded"
+    assert r_fail["ingest_ran"] is True
+    assert outage_daemon._last_ingest_at is None
+    assert scorer_creations == 3  # 0 unscored articles -> did not load scorer at all
+    # Next cycle 30m later retries immediately instead of masking outage for 12h
+    outage_daemon._alpaca_news_provider = _CountingNewsProv()
+    r_rec = outage_daemon.run_once(now_utc=t0 + timedelta(hours=13, minutes=32))
+    assert r_rec["status"] == "healthy"
+    assert r_rec["ingest_ran"] is True
+    assert outage_daemon._last_ingest_at == t0 + timedelta(hours=13, minutes=32)
+    assert scorer_creations == 4
+
+    # 6) Active mode (w_news_sentiment > 0.0): eager load on startup, 900s sleep, runs every cycle
+    raw_strat["strategy"]["w_news_sentiment"] = 0.2
+    (cfg_dir / "strategy.yaml").write_text(yaml.safe_dump(raw_strat), encoding="utf-8")
+    active_daemon = NewsNlpDaemon(
+        EnvSettings(agy_data_dir=data_dir, agy_config_dir=cfg_dir, nlp_backend="lexicon"),
+        data_dir,
+        cfg_dir,
+        db=db,
+        alpaca_news_provider=_CountingNewsProv(),
+        finnhub_news_provider=_StubNewsProvider([]),
+        rss_collector=list,
+        yfinance_collector=lambda _syms: [],
+        network_check_fn=lambda: True,
+    )
+    active_daemon.startup(now_utc=t0 + timedelta(hours=14))
+    assert active_daemon._archive_mode is False
+    assert active_daemon._scorer is not None
+    assert scorer_creations == 5
+    assert active_daemon.get_sleep_seconds(t0 + timedelta(hours=14)) == pytest.approx(900.0)
+
+    ra1 = active_daemon.run_once(now_utc=t0 + timedelta(hours=14, minutes=1))
+    ra2 = active_daemon.run_once(now_utc=t0 + timedelta(hours=14, minutes=16))
+    assert ra1["mode"] == "active"
+    assert ra1["archive_mode"] is False
+    assert ra1["ingest_ran"] is True
+    assert ra2["mode"] == "active"
+    assert ra2["ingest_ran"] is True
+    assert active_daemon._scorer is not None
+    assert fetch_calls == 6
 
 

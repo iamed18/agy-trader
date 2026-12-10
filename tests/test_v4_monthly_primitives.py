@@ -1304,7 +1304,7 @@ def test_morning_plan_honors_regime_mode_and_daemons_scope_auxiliary_work(
     # 1) When flat -> first 25 equities
     nlp_daemon.run_once(now_utc=now_utc)
     assert len(seen_fh_syms[-1]) == 25
-    # 2) When holding EQ10 -> prioritizes held position(s)
+    # 2) When holding EQ10 -> prioritizes held position(s) (advance past 12h archive batch interval)
     db.replace_live_positions(
         [
             {
@@ -1319,7 +1319,7 @@ def test_morning_plan_honors_regime_mode_and_daemons_scope_auxiliary_work(
             }
         ]
     )
-    nlp_daemon.run_once(now_utc=now_utc)
+    nlp_daemon.run_once(now_utc=now_utc + timedelta(hours=13))
     assert seen_fh_syms[-1] == ["EQ10"]
 
 

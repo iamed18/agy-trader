@@ -31,6 +31,8 @@ from agy_trader.core.blackout import (
 from agy_trader.core.calendar import (
     is_nyse_regular_open_at,
     is_nyse_trading_day,
+    next_nyse_regular_open_utc,
+    nyse_rth_close_et,
     nyse_trading_days_apart,
 )
 from agy_trader.core.config import (
@@ -222,8 +224,8 @@ class TraderDaemon(DaemonRunner):
         require_env_file: bool = False,
         discord_notifier: DiscordWebhookNotifier | None = None,
         poll_interval_open_seconds: float = 30.0,
-        poll_interval_closed_seconds: float = 300.0,
-        snapshot_interval_open_seconds: float = 300.0,
+        poll_interval_closed_seconds: float = 1800.0,
+        snapshot_interval_open_seconds: float = 1800.0,
         snapshot_interval_closed_seconds: float = 3600.0,
         max_network_wait_seconds: float = 120.0,
         stop_event: threading.Event | None = None,
@@ -574,7 +576,8 @@ class TraderDaemon(DaemonRunner):
         trading_client = self.broker.trading_client if self.broker is not None else None
         if check_market_open(ref, trading_client):
             return self.poll_interval_open_seconds
-        return self.poll_interval_closed_seconds
+        secs_to_open = max(1.0, (next_nyse_regular_open_utc(ref) - ref).total_seconds())
+        return min(self.poll_interval_closed_seconds, secs_to_open)
 
     def startup(self, now_utc: datetime | None = None) -> None:
         validate_trading_mode(self.settings)
@@ -1681,8 +1684,25 @@ class TraderDaemon(DaemonRunner):
             self._last_snapshot_at is None
             or (now - self._last_snapshot_at).total_seconds() >= snap_cadence
         )
+        if market_open:
+            close_dt_et = (
+                next_close_utc.astimezone(NY_TZ)
+                if next_close_utc is not None
+                and next_close_utc.astimezone(NY_TZ).date() == now_et.date()
+                else datetime.combine(
+                    now_et.date(), nyse_rth_close_et(now_et.date()), tzinfo=NY_TZ
+                )
+            )
+            if (
+                close_dt_et - timedelta(minutes=5) <= now_et < close_dt_et
+                and (
+                    self._last_snapshot_at is None
+                    or (now - self._last_snapshot_at).total_seconds() >= 300.0
+                )
+            ):
+                due_for_snapshot = True
 
-        if should_rebalance or due_for_snapshot:
+        if should_rebalance or (due_for_snapshot and market_open):
             comp_benchmarks = [
                 s.strip().upper()
                 for s in app_cfg.backtest.comparison_benchmarks
@@ -1771,15 +1791,38 @@ class TraderDaemon(DaemonRunner):
                 net_notional += notional
             gross_exposure = gross_notional / equity if equity > 1e-9 else 0.0
             net_exposure = net_notional / equity if equity > 1e-9 else 0.0
-            spy_close, ew50_index = self._compute_baselines(
-                universe, app_cfg.backtest.benchmark_symbol, live_marks
-            )
-            spmo_close = self._resolve_symbol_mark(
-                "SPMO", live_marks, prefer_consolidated_iex_fallback=True
-            )
-            qmom_close = self._resolve_symbol_mark(
-                "QMOM", live_marks, prefer_consolidated_iex_fallback=True
-            )
+            if market_open or rebalance_result is not None:
+                spy_close, ew50_index = self._compute_baselines(
+                    universe, app_cfg.backtest.benchmark_symbol, live_marks
+                )
+                spmo_close = self._resolve_symbol_mark(
+                    "SPMO", live_marks, prefer_consolidated_iex_fallback=True
+                )
+                qmom_close = self._resolve_symbol_mark(
+                    "QMOM", live_marks, prefer_consolidated_iex_fallback=True
+                )
+            else:
+                prev_snap = self.db.get_latest_portfolio_snapshot()
+                spy_close = prev_snap.get("spy_close") if prev_snap is not None else None
+                ew50_index = prev_snap.get("ew50_index") if prev_snap is not None else None
+                spmo_close = prev_snap.get("spmo_close") if prev_snap is not None else None
+                qmom_close = prev_snap.get("qmom_close") if prev_snap is not None else None
+                if spy_close is None or ew50_index is None:
+                    pq_spy, pq_ew50 = self._compute_baselines(
+                        universe, app_cfg.backtest.benchmark_symbol, {}
+                    )
+                    if spy_close is None:
+                        spy_close = pq_spy
+                    if ew50_index is None:
+                        ew50_index = pq_ew50
+                if spmo_close is None:
+                    spmo_close = self._resolve_symbol_mark(
+                        "SPMO", {}, prefer_consolidated_iex_fallback=False
+                    )
+                if qmom_close is None:
+                    qmom_close = self._resolve_symbol_mark(
+                        "QMOM", {}, prefer_consolidated_iex_fallback=False
+                    )
             self.db.insert_portfolio_snapshot(
                 timestamp=now,
                 equity=round(equity, 2),

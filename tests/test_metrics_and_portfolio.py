@@ -1206,4 +1206,35 @@ def test_calendar_half_day_closes_cutoffs_and_latest_completed_session() -> None
     assert is_nyse_trading_day(date(2023, 1, 2)) is False
 
 
+def test_next_nyse_regular_open_utc_preopen_intraday_weekend_and_holiday() -> None:
+    from agy_trader.core.calendar import next_nyse_regular_open_utc
+
+    # Pre-open on regular trading day (Mon 2026-12-07 08:00 EST -> same day 09:30 EST = 14:30 UTC)
+    preopen = datetime(2026, 12, 7, 8, 0, tzinfo=NY_TZ).astimezone(UTC)
+    assert next_nyse_regular_open_utc(preopen) == datetime(2026, 12, 7, 14, 30, tzinfo=UTC)
+
+    # Naive UTC datetime treated as UTC
+    naive_preopen = datetime(2026, 12, 7, 13, 0)
+    assert next_nyse_regular_open_utc(naive_preopen) == datetime(2026, 12, 7, 14, 30, tzinfo=UTC)
+
+    # Exact 09:30 EST open & intraday -> advances to next trading day (Tue 2026-12-08 09:30 EST)
+    at_open = datetime(2026, 12, 7, 9, 30, tzinfo=NY_TZ).astimezone(UTC)
+    intraday = datetime(2026, 12, 7, 12, 15, tzinfo=NY_TZ).astimezone(UTC)
+    expected_tue = datetime(2026, 12, 8, 14, 30, tzinfo=UTC)
+    assert next_nyse_regular_open_utc(at_open) == expected_tue
+    assert next_nyse_regular_open_utc(intraday) == expected_tue
+
+    # Friday evening after close (Fri 2026-12-04 18:00 EST -> Mon 2026-12-07 09:30 EST)
+    fri_evening = datetime(2026, 12, 4, 18, 0, tzinfo=NY_TZ).astimezone(UTC)
+    assert next_nyse_regular_open_utc(fri_evening) == datetime(2026, 12, 7, 14, 30, tzinfo=UTC)
+
+    # Holiday weekend: Thu 2026-07-02 18:00 EDT -> skips observed Fri Jul 3 + Sat/Sun -> Mon 2026-07-06 09:30 EDT (13:30 UTC)
+    thu_before_jul4 = datetime(2026, 7, 2, 18, 0, tzinfo=NY_TZ).astimezone(UTC)
+    assert next_nyse_regular_open_utc(thu_before_jul4) == datetime(2026, 7, 6, 13, 30, tzinfo=UTC)
+
+    # Good Friday holiday weekend: Thu 2026-04-02 16:30 EDT -> Mon 2026-04-06 09:30 EDT (13:30 UTC)
+    thu_before_good_friday = datetime(2026, 4, 2, 16, 30, tzinfo=NY_TZ).astimezone(UTC)
+    assert next_nyse_regular_open_utc(thu_before_good_friday) == datetime(2026, 4, 6, 13, 30, tzinfo=UTC)
+
+
 

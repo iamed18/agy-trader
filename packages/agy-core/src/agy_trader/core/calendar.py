@@ -80,6 +80,19 @@ def is_nyse_regular_open_at(ts_utc: datetime) -> bool:
     return time(9, 30) <= ts_et.time() < nyse_rth_close_et(d_et)
 
 
+def next_nyse_regular_open_utc(now_utc: datetime) -> datetime:
+    """Return the next NYSE regular-session open (09:30 ET) in UTC."""
+    ts = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+    ts_et = ts.astimezone(_NY_TZ)
+    d_et = ts_et.date()
+    if is_nyse_trading_day(d_et) and ts_et.time() < time(9, 30):
+        return datetime.combine(d_et, time(9, 30), tzinfo=_NY_TZ).astimezone(UTC)
+    probe = d_et + timedelta(days=1)
+    while not is_nyse_trading_day(probe):
+        probe += timedelta(days=1)
+    return datetime.combine(probe, time(9, 30), tzinfo=_NY_TZ).astimezone(UTC)
+
+
 def latest_completed_nyse_session_date(
     now_utc: datetime,
     *,

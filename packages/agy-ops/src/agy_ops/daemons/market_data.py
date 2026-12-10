@@ -12,9 +12,7 @@ from typing import Any
 import httpx
 import structlog
 import yaml
-from alpaca.data.enums import DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockSnapshotRequest
 
 from agy_trader.core.blackout import NON_EQUITY_ETF_SECTORS
 from agy_trader.core.calendar import (
@@ -54,26 +52,6 @@ from .common import (
 logger = structlog.get_logger(__name__)
 
 
-def _extract_snapshot_price(snap: Any) -> float | None:
-    if isinstance(snap, dict):
-        for key in ("latest_trade", "minute_bar", "daily_bar"):
-            sub = snap.get(key)
-            if isinstance(sub, dict):
-                px = sub.get("price") or sub.get("close") or sub.get("c") or sub.get("p")
-                if px is not None and float(px) > 0.0:
-                    return float(px)
-        return None
-    for attr in ("latest_trade", "minute_bar", "daily_bar"):
-        sub = getattr(snap, attr, None)
-        if sub is None:
-            continue
-        for field in ("price", "close"):
-            val = getattr(sub, field, None)
-            if val is not None and float(val) > 0.0:
-                return float(val)
-    return None
-
-
 class MarketDataDaemon(DaemonRunner):
     """Always-on market data, macro, earnings, and SEC EDGAR ingestion daemon."""
 
@@ -93,8 +71,8 @@ class MarketDataDaemon(DaemonRunner):
         snapshot_client: Any = None,
         trading_client: Any = None,
         network_check_fn: Callable[[], bool] | None = None,
-        poll_interval_open_seconds: float = 60.0,
-        poll_interval_closed_seconds: float = 300.0,
+        poll_interval_open_seconds: float = 900.0,
+        poll_interval_closed_seconds: float = 1800.0,
         eod_retry_interval_seconds: float = 300.0,
         min_bars_required: int = 300,
         max_network_wait_seconds: float = 120.0,
@@ -134,8 +112,6 @@ class MarketDataDaemon(DaemonRunner):
         self._last_eod_session_date: str | None = None
         self._last_eod_attempt_at: datetime | None = None
         self._last_prune_date: str | None = None
-        self._latest_snapshot_at: str | None = None
-        self._latest_snapshot_count: int = 0
         self._boot_network_ok: bool = False
         self._boot_backfill_done: bool = False
 
@@ -495,34 +471,25 @@ class MarketDataDaemon(DaemonRunner):
             "etf_holdings_saved": etf_holdings_saved,
         }
 
-    def _poll_intraday_snapshots(self, symbols: list[str], now_utc: datetime) -> int:
-        """Fetch latest snapshots in bounded batches without retaining DataFrames."""
-        client = self._get_data_client()
-        if client is None or not hasattr(client, "get_stock_snapshot"):
-            return 0
-        feed = DataFeed.SIP if self.settings.alpaca_data_feed == "sip" else DataFeed.IEX
-        fresh_count = 0
-        for idx in range(0, len(symbols), 25):
-            batch = symbols[idx : idx + 25]
-            try:
-                req = StockSnapshotRequest(symbol_or_symbols=batch, feed=feed)
-                resp = client.get_stock_snapshot(req)
-                if isinstance(resp, dict):
-                    for snap in resp.values():
-                        if _extract_snapshot_price(snap) is not None:
-                            fresh_count += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("intraday_snapshot_poll_failed", error=str(exc))
-        if fresh_count > 0:
-            self._latest_snapshot_at = now_utc.isoformat()
-        self._latest_snapshot_count = fresh_count
-        return fresh_count
-
     def get_sleep_seconds(self, now_utc: datetime | None = None) -> float:
         ref = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
-        if check_market_open(ref, self._trading_client):
-            return self.poll_interval_open_seconds
-        return self.poll_interval_closed_seconds
+        base = (
+            self.poll_interval_open_seconds
+            if check_market_open(ref, self._trading_client)
+            else self.poll_interval_closed_seconds
+        )
+        if not self._boot_backfill_done:
+            return min(base, self.eod_retry_interval_seconds)
+        now_et = ref.astimezone(NY_TZ)
+        session_date = now_et.date().isoformat()
+        if is_nyse_trading_day(now_et.date()) and self._last_eod_session_date != session_date:
+            eod_ready_dt = datetime.combine(
+                now_et.date(), nyse_rth_close_et(now_et.date()), tzinfo=NY_TZ
+            ) + timedelta(minutes=5)
+            if now_et < eod_ready_dt:
+                return min(base, max(1.0, (eod_ready_dt - now_et).total_seconds()))
+            return min(base, self.eod_retry_interval_seconds)
+        return base
 
     def startup(self, now_utc: datetime | None = None) -> None:
         now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
@@ -614,9 +581,6 @@ class MarketDataDaemon(DaemonRunner):
                 )
 
         all_mark_symbols = list(dict.fromkeys(symbols + self._comparison_benchmark_symbols()))
-        snapshots_count = 0
-        if market_open:
-            snapshots_count = self._poll_intraday_snapshots(all_mark_symbols, now)
 
         eod_ran = False
         eod_bars_saved = 0
@@ -711,8 +675,6 @@ class MarketDataDaemon(DaemonRunner):
             "market_open": market_open,
             "boot_backfill_done": self._boot_backfill_done,
             "boot_recovered": boot_recovered,
-            "snapshots_count": snapshots_count,
-            "latest_snapshot_at": self._latest_snapshot_at,
             "eod_session_date": self._last_eod_session_date,
             "eod_ran": eod_ran,
             "eod_failed": eod_failed,

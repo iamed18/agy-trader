@@ -302,11 +302,11 @@ def _resolve_ops_blackout(
 
 def _expected_heartbeat_max_age(daemon_name: str, *, market_open: bool) -> float:
     if daemon_name == "news-nlp":
-        return 1500.0
+        return 2400.0
     if daemon_name == "trader":
-        return 180.0 if market_open else 900.0
+        return 180.0 if market_open else 2400.0
     if daemon_name == "market-data":
-        return 240.0 if market_open else 900.0
+        return 1500.0 if market_open else 2400.0
     return 240.0 if market_open else 600.0
 
 
