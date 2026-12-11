@@ -139,6 +139,16 @@
     document.getElementById("kpi-exposure").textContent =
       `Gross ${(Number(data.gross_exposure || 0) * 100).toFixed(1)}% · Net ${(Number(data.net_exposure || 0) * 100).toFixed(1)}%`;
 
+    const ddLimitEl = document.getElementById("drawdown-limit");
+    if (ddLimitEl) {
+      const limits = data.risk_limits || {};
+      const ddPct = Number(limits.max_drawdown_halt_pct);
+      const dailyPct = Number(limits.daily_loss_halt_pct);
+      if (Number.isFinite(ddPct) && Number.isFinite(dailyPct)) {
+        ddLimitEl.textContent = `Kill-switch: -${ddPct.toFixed(1)}% DD / -${dailyPct.toFixed(1)}% Daily`;
+      }
+    }
+
     const dials = data.control_dials || {};
     const dialsPill = document.getElementById("dials-pill");
     if (dials.pause_new_entries) {

@@ -812,7 +812,6 @@ def test_trader_daemon_active_rebalance_checkpoint_monthly_schedules(tmp_path: P
     config_dir.mkdir()
     db = StateDB(data_dir / "state.db")
     settings = EnvSettings(
-        _env_file=None,
         alpaca_paper=True,
         alpaca_api_key="test_key",
         alpaca_secret_key="test_secret",
@@ -832,7 +831,7 @@ def test_trader_daemon_active_rebalance_checkpoint_monthly_schedules(tmp_path: P
         cfg = AppConfig(
             strategy=StrategyConfig(
                 rebalance_checkpoints_et=["15:40"],
-                rebalance_schedule=sched,  # type: ignore[arg-type]
+                rebalance_schedule=sched,
             )
         )
         return daemon._active_rebalance_checkpoint(
@@ -945,7 +944,6 @@ def test_trader_daemon_monthly_midmonth_day1_catchup_and_non_consuming_failures(
     config_dir.mkdir()
     db = StateDB(data_dir / "state.db")
     settings = EnvSettings(
-        _env_file=None,
         alpaca_paper=True,
         alpaca_api_key="test_key",
         alpaca_secret_key="test_secret",
@@ -965,7 +963,7 @@ def test_trader_daemon_monthly_midmonth_day1_catchup_and_non_consuming_failures(
         cfg = AppConfig(
             strategy=StrategyConfig(
                 rebalance_checkpoints_et=["15:40"],
-                rebalance_schedule=sched,  # type: ignore[arg-type]
+                rebalance_schedule=sched,
             )
         )
         return daemon._active_rebalance_checkpoint(
@@ -1160,7 +1158,6 @@ def test_trader_daemon_excludes_etfs_from_signal_universe_when_enabled(tmp_path:
             )
 
     settings = EnvSettings(
-        _env_file=None,
         alpaca_paper=True,
         alpaca_api_key="test-key",
         alpaca_secret_key="test-secret",
@@ -1254,7 +1251,6 @@ def test_morning_plan_honors_regime_mode_and_daemons_scope_auxiliary_work(
 
     monkeypatch.setattr("agy_ops.daemons.market_data.SecEdgarProvider", _CapSecProv)
     md_settings = EnvSettings(
-        _env_file=None,
         sec_edgar_user_agent="test-agent ops@example.com",
         agy_data_dir=data_dir,
         agy_config_dir=cfg_dir,
@@ -1285,7 +1281,6 @@ def test_morning_plan_honors_regime_mode_and_daemons_scope_auxiliary_work(
 
     monkeypatch.setattr("agy_ops.daemons.news_nlp.FinnhubNewsProvider", _CapFhProv)
     nlp_settings = EnvSettings(
-        _env_file=None,
         finnhub_api_key="test-fh-key",
         nlp_backend="lexicon",
         agy_data_dir=data_dir,
@@ -1541,7 +1536,6 @@ def test_trader_daemon_run_once_state_machine_and_stop_non_widening_e2e(tmp_path
     snap_client = _MiniSnapClient({"SPY": 106.0, "AAA": 140.0, "BBB": 115.0, "CCC": 95.0}, rebal_dt)
     tc = _MiniTradingClient()
     settings = EnvSettings(
-        _env_file=None,
         alpaca_paper=True,
         alpaca_api_key="test-key",
         alpaca_secret_key="test-secret",

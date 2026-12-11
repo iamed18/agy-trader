@@ -4,8 +4,8 @@ import json
 import math
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +18,7 @@ from agy_trader.core.models import (
     MacroPoint,
     NewsArticle,
     SecFilingEvent,
+    UniverseSymbol,
     ensure_utc,
 )
 from agy_trader.data.news_filters import is_forward_only_source
@@ -80,11 +81,42 @@ class StateDB:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 30000;")
         except Exception:
             conn.close()
             raise
         return conn
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Acquire a SQLite IMMEDIATE write transaction with clean rollback."""
+        if self.read_only:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        with closing(self._connect(isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _ensure_table_columns(
+        conn: sqlite3.Connection,
+        table_name: str,
+        columns: Sequence[tuple[str, str]],
+    ) -> None:
+        existing_cols = {
+            str(r["name"])
+            for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        for col_name, col_ddl in columns:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn, conn:
@@ -302,22 +334,101 @@ class StateDB:
                         min_top_weight REAL NOT NULL DEFAULT 0.0,
                         updated_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS rebalance_runs (
+                        run_id TEXT PRIMARY KEY,
+                        daemon_name TEXT NOT NULL,
+                        session_date TEXT NOT NULL,
+                        checkpoint TEXT NOT NULL,
+                        year INTEGER NOT NULL,
+                        month INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        paused INTEGER NOT NULL DEFAULT 0,
+                        proposed_count INTEGER NOT NULL DEFAULT 0,
+                        approved_count INTEGER NOT NULL DEFAULT 0,
+                        filled_count INTEGER NOT NULL DEFAULT 0,
+                        failed_orders_count INTEGER NOT NULL DEFAULT 0,
+                        gated_count INTEGER NOT NULL DEFAULT 0,
+                        transient_risk_reject_count INTEGER NOT NULL DEFAULT 0,
+                        errors_json TEXT NOT NULL DEFAULT '[]',
+                        started_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_rebalance_runs_ym_status
+                        ON rebalance_runs (daemon_name, year, month, status);
+
+                    CREATE INDEX IF NOT EXISTS idx_rebalance_runs_session_ckpt
+                        ON rebalance_runs (session_date, checkpoint, status);
+
+                    CREATE TABLE IF NOT EXISTS execution_intents (
+                        intent_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        session_date TEXT NOT NULL,
+                        checkpoint TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        pass_num INTEGER NOT NULL,
+                        side TEXT NOT NULL,
+                        is_risk_reducing INTEGER NOT NULL,
+                        requested_qty REAL NOT NULL,
+                        pre_trade_broker_qty REAL,
+                        limit_client_order_id TEXT NOT NULL,
+                        fallback_client_order_id TEXT NOT NULL,
+                        limit_filled_qty REAL NOT NULL DEFAULT 0.0,
+                        fallback_filled_qty REAL NOT NULL DEFAULT 0.0,
+                        state TEXT NOT NULL,
+                        error_message TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_execution_intents_session
+                        ON execution_intents (session_date, checkpoint, symbol);
+
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_intents_limit_cid
+                        ON execution_intents (limit_client_order_id);
+
+                    CREATE TABLE IF NOT EXISTS known_asset_metadata (
+                        symbol TEXT PRIMARY KEY,
+                        asset_type TEXT NOT NULL,
+                        sector TEXT NOT NULL,
+                        verified_source TEXT NOT NULL DEFAULT 'universe',
+                        updated_at TEXT NOT NULL
+                    );
                     """
             )
-            existing_snap_cols = {
-                str(r["name"])
-                for r in conn.execute("PRAGMA table_info(portfolio_snapshots)").fetchall()
-            }
-            if "spmo_close" not in existing_snap_cols:
-                conn.execute("ALTER TABLE portfolio_snapshots ADD COLUMN spmo_close REAL")
-            if "qmom_close" not in existing_snap_cols:
-                conn.execute("ALTER TABLE portfolio_snapshots ADD COLUMN qmom_close REAL")
-            existing_order_cols = {
-                str(r["name"])
-                for r in conn.execute("PRAGMA table_info(live_orders)").fetchall()
-            }
-            if "error_message" not in existing_order_cols:
-                conn.execute("ALTER TABLE live_orders ADD COLUMN error_message TEXT")
+            self._ensure_table_columns(
+                conn,
+                "portfolio_snapshots",
+                [("spmo_close", "REAL"), ("qmom_close", "REAL")],
+            )
+            self._ensure_table_columns(
+                conn,
+                "live_orders",
+                [("error_message", "TEXT")],
+            )
+            self._ensure_table_columns(
+                conn,
+                "live_positions",
+                [
+                    ("broker_stop_order_id", "TEXT"),
+                    ("broker_stop_qty", "REAL NOT NULL DEFAULT 0.0"),
+                    ("software_stop_qty", "REAL NOT NULL DEFAULT 0.0"),
+                    ("stop_basis_qty", "REAL"),
+                    ("stop_basis_avg_entry", "REAL"),
+                    ("asset_type", "TEXT"),
+                ],
+            )
+            self._ensure_table_columns(
+                conn,
+                "control_dials",
+                [
+                    ("daily_loss_halt_session", "TEXT"),
+                    ("drawdown_halt_until_session", "TEXT"),
+                    ("hwm_override_equity", "REAL"),
+                    ("hwm_override_at", "TEXT"),
+                ],
+            )
 
     def _load_symbols_map(
         self, conn: sqlite3.Connection, article_ids: list[str]
@@ -455,8 +566,9 @@ class StateDB:
     def get_unscored_news(
         self, scorer_model: str | None = None, limit: int = 500
     ) -> list[NewsArticle]:
+        clean_model = scorer_model.strip() if scorer_model is not None else None
         with closing(self._connect()) as conn:
-            if scorer_model is not None:
+            if clean_model and clean_model != "lexicon-v1":
                 rows = conn.execute(
                     """
                     SELECT *
@@ -467,7 +579,7 @@ class StateDB:
                     ORDER BY published_at ASC
                     LIMIT ?
                     """,
-                    (scorer_model, limit),
+                    (clean_model, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -475,6 +587,7 @@ class StateDB:
                     SELECT *
                     FROM news_articles
                     WHERE sentiment_score IS NULL
+                       OR scorer_model IS NULL
                     ORDER BY published_at ASC
                     LIMIT ?
                     """,
@@ -510,8 +623,14 @@ class StateDB:
                             scorer_model = ?,
                             scored_at = ?
                         WHERE article_id = ?
+                          AND (
+                              ? != 'lexicon-v1'
+                              OR sentiment_score IS NULL
+                              OR scorer_model IS NULL
+                              OR scorer_model = 'lexicon-v1'
+                          )
                         """,
-                    (score, label, confidence, scorer_model, now_iso, article_id),
+                    (score, label, confidence, scorer_model, now_iso, article_id, scorer_model),
                 )
                 updated += cur.rowcount
         return updated
@@ -753,26 +872,50 @@ class StateDB:
             for row in rows
         ]
 
-    def get_control_dials(self) -> ControlDials:
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM control_dials WHERE id = 1"
-            ).fetchone()
-        if row is None:
-            return ControlDials()
+    @staticmethod
+    def _row_to_control_dials(row: sqlite3.Row) -> ControlDials:
+        keys = set(row.keys())
         blacklist_raw = json.loads(str(row["blacklisted_symbols_json"]))
+        hwm_ov_eq = (
+            float(row["hwm_override_equity"])
+            if "hwm_override_equity" in keys and row["hwm_override_equity"] is not None
+            else None
+        )
+        hwm_ov_at = (
+            _iso_to_dt(str(row["hwm_override_at"]))
+            if "hwm_override_at" in keys and row["hwm_override_at"] is not None
+            else None
+        )
         return ControlDials(
             pause_new_entries=bool(row["pause_new_entries"]),
             exposure_multiplier=float(row["exposure_multiplier"]),
             allow_shorting=bool(row["allow_shorting"]),
             blacklisted_symbols=blacklist_raw,
+            daily_loss_halt_session=(
+                str(row["daily_loss_halt_session"])
+                if "daily_loss_halt_session" in keys
+                and row["daily_loss_halt_session"] is not None
+                else None
+            ),
+            drawdown_halt_until_session=(
+                str(row["drawdown_halt_until_session"])
+                if "drawdown_halt_until_session" in keys
+                and row["drawdown_halt_until_session"] is not None
+                else None
+            ),
+            hwm_override_equity=hwm_ov_eq,
+            hwm_override_at=hwm_ov_at,
             updated_by=str(row["updated_by"]),
             reason=str(row["reason"]),
             updated_at=_iso_to_dt(str(row["updated_at"])),
         )
 
-    def update_control_dials(
-        self, new_dials: ControlDials, actor: str, reason: str
+    @staticmethod
+    def _write_control_dials_row(
+        conn: sqlite3.Connection,
+        new_dials: ControlDials,
+        actor: str,
+        reason: str,
     ) -> ControlDials:
         ts_utc = ensure_utc(new_dials.updated_at)
         validated = ControlDials.model_validate(
@@ -788,42 +931,86 @@ class StateDB:
             sort_keys=True,
         )
         ts_iso = _dt_to_iso(validated.updated_at)
+        hwm_at_iso = (
+            _dt_to_iso(validated.hwm_override_at)
+            if validated.hwm_override_at is not None
+            else None
+        )
         dials_audit_json = validated.model_dump_json()
 
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                """
-                    INSERT INTO control_dials (
-                        id, pause_new_entries, exposure_multiplier, allow_shorting,
-                        blacklisted_symbols_json, updated_by, reason, updated_at
-                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        pause_new_entries = excluded.pause_new_entries,
-                        exposure_multiplier = excluded.exposure_multiplier,
-                        allow_shorting = excluded.allow_shorting,
-                        blacklisted_symbols_json = excluded.blacklisted_symbols_json,
-                        updated_by = excluded.updated_by,
-                        reason = excluded.reason,
-                        updated_at = excluded.updated_at
-                    """,
-                (
-                    int(validated.pause_new_entries),
-                    validated.exposure_multiplier,
-                    int(validated.allow_shorting),
-                    blacklist_json,
-                    validated.updated_by,
-                    validated.reason,
-                    ts_iso,
-                ),
-            )
-            conn.execute(
-                """
-                    INSERT INTO control_audit_log (changed_at, actor, reason, dials_json)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                (ts_iso, actor, reason, dials_audit_json),
-            )
+        conn.execute(
+            """
+                INSERT INTO control_dials (
+                    id, pause_new_entries, exposure_multiplier, allow_shorting,
+                    blacklisted_symbols_json, daily_loss_halt_session,
+                    drawdown_halt_until_session, hwm_override_equity, hwm_override_at,
+                    updated_by, reason, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    pause_new_entries = excluded.pause_new_entries,
+                    exposure_multiplier = excluded.exposure_multiplier,
+                    allow_shorting = excluded.allow_shorting,
+                    blacklisted_symbols_json = excluded.blacklisted_symbols_json,
+                    daily_loss_halt_session = excluded.daily_loss_halt_session,
+                    drawdown_halt_until_session = excluded.drawdown_halt_until_session,
+                    hwm_override_equity = excluded.hwm_override_equity,
+                    hwm_override_at = excluded.hwm_override_at,
+                    updated_by = excluded.updated_by,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+            (
+                int(validated.pause_new_entries),
+                validated.exposure_multiplier,
+                int(validated.allow_shorting),
+                blacklist_json,
+                validated.daily_loss_halt_session,
+                validated.drawdown_halt_until_session,
+                validated.hwm_override_equity,
+                hwm_at_iso,
+                validated.updated_by,
+                validated.reason,
+                ts_iso,
+            ),
+        )
+        conn.execute(
+            """
+                INSERT INTO control_audit_log (changed_at, actor, reason, dials_json)
+                VALUES (?, ?, ?, ?)
+                """,
+            (ts_iso, actor, reason, dials_audit_json),
+        )
         return validated
+
+    def get_control_dials(self) -> ControlDials:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM control_dials WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return ControlDials()
+        return self._row_to_control_dials(row)
+
+    def update_control_dials(
+        self, new_dials: ControlDials, actor: str, reason: str
+    ) -> ControlDials:
+        with self._write_tx() as conn:
+            return self._write_control_dials_row(conn, new_dials, actor, reason)
+
+    def mutate_control_dials(
+        self,
+        mutator_fn: Callable[[ControlDials], ControlDials],
+        actor: str,
+        reason: str,
+    ) -> ControlDials:
+        """Atomically read, transform, persist, and audit control_dials under BEGIN IMMEDIATE."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM control_dials WHERE id = 1"
+            ).fetchone()
+            current = self._row_to_control_dials(row) if row is not None else ControlDials()
+            updated = mutator_fn(current)
+            return self._write_control_dials_row(conn, updated, actor, reason)
 
     def get_control_audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
@@ -885,17 +1072,7 @@ class StateDB:
                 if dials_row is None:
                     current_dials = ControlDials()
                 else:
-                    current_dials = ControlDials(
-                        pause_new_entries=bool(dials_row["pause_new_entries"]),
-                        exposure_multiplier=float(dials_row["exposure_multiplier"]),
-                        allow_shorting=bool(dials_row["allow_shorting"]),
-                        blacklisted_symbols=json.loads(
-                            str(dials_row["blacklisted_symbols_json"])
-                        ),
-                        updated_by=str(dials_row["updated_by"]),
-                        reason=str(dials_row["reason"]),
-                        updated_at=_iso_to_dt(str(dials_row["updated_at"])),
-                    )
+                    current_dials = self._row_to_control_dials(dials_row)
                 audit_dials = current_dials.model_copy(
                     update={
                         "updated_by": actor,
@@ -1177,7 +1354,7 @@ class StateDB:
         if norm_status == "filled":
             clean_err = None
 
-        with closing(self._connect()) as conn, conn:
+        with self._write_tx() as conn:
             conn.execute(
                 """
                 INSERT INTO live_orders (
@@ -1189,11 +1366,18 @@ class StateDB:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_order_id) DO UPDATE SET
                     broker_order_id = COALESCE(excluded.broker_order_id, live_orders.broker_order_id),
+                    run_id = excluded.run_id,
+                    order_type = excluded.order_type,
+                    qty = excluded.qty,
                     status = excluded.status,
                     limit_price = COALESCE(excluded.limit_price, live_orders.limit_price),
                     stop_price = COALESCE(excluded.stop_price, live_orders.stop_price),
                     filled_qty = excluded.filled_qty,
                     filled_avg_price = COALESCE(excluded.filled_avg_price, live_orders.filled_avg_price),
+                    reference_price = CASE
+                        WHEN excluded.reference_price > 0.0 THEN excluded.reference_price
+                        ELSE live_orders.reference_price
+                    END,
                     realized_slippage_bps = COALESCE(
                         excluded.realized_slippage_bps, live_orders.realized_slippage_bps
                     ),
@@ -1335,47 +1519,166 @@ class StateDB:
             raise
         return [self._row_to_live_order(row) for row in rows]
 
-    def replace_live_positions(self, positions: Sequence[dict[str, Any]]) -> int:
+    def replace_live_positions(
+        self,
+        positions: Sequence[dict[str, Any]],
+        *,
+        skip_if_unchanged: bool = False,
+    ) -> int:
         now_iso = _dt_to_iso(datetime.now(UTC))
         rows_to_insert: list[tuple[Any, ...]] = []
+        normalized_snapshots: list[tuple[Any, ...]] = []
         for pos in positions:
             sym = str(pos["symbol"]).strip().upper()
             if not sym:
                 raise ValueError("Position symbol must not be empty")
             upd_iso = _coerce_ts_iso(pos.get("updated_at")) if pos.get("updated_at") else now_iso
+            qty_val = float(pos["qty"])
+            avg_entry_val = float(pos["avg_entry_price"])
+            mkt_val = float(pos["market_price"])
+            upnl_val = float(pos["unrealized_pnl"])
             stop_px_raw = pos.get("stop_price")
+            stop_px_val = float(stop_px_raw) if stop_px_raw is not None else None
+
+            raw_stop_id = (
+                str(pos["stop_order_id"]) if pos.get("stop_order_id") is not None else None
+            )
+            raw_broker_stop_id = (
+                str(pos["broker_stop_order_id"])
+                if pos.get("broker_stop_order_id") is not None
+                else (raw_stop_id if raw_stop_id and raw_stop_id != "software" else None)
+            )
+            if "broker_stop_qty" in pos and pos.get("broker_stop_qty") is not None:
+                broker_stop_qty_val = float(pos["broker_stop_qty"])
+            elif raw_broker_stop_id is not None:
+                broker_stop_qty_val = float(int(abs(qty_val)))
+            else:
+                broker_stop_qty_val = 0.0
+
+            if "software_stop_qty" in pos and pos.get("software_stop_qty") is not None:
+                software_stop_qty_val = float(pos["software_stop_qty"])
+            elif raw_stop_id == "software" and qty_val > 0.0:
+                software_stop_qty_val = round(max(0.0, qty_val - broker_stop_qty_val), 6)
+            else:
+                software_stop_qty_val = 0.0
+
+            if raw_stop_id is None:
+                if raw_broker_stop_id is not None:
+                    raw_stop_id = raw_broker_stop_id
+                elif software_stop_qty_val > 1e-9:
+                    raw_stop_id = "software"
+
+            basis_qty_raw = pos.get("stop_basis_qty")
+            basis_entry_raw = pos.get("stop_basis_avg_entry")
+            basis_qty_val = (
+                float(basis_qty_raw)
+                if basis_qty_raw is not None
+                else (qty_val if stop_px_val is not None else None)
+            )
+            basis_entry_val = (
+                float(basis_entry_raw)
+                if basis_entry_raw is not None
+                else (avg_entry_val if stop_px_val is not None else None)
+            )
+            asset_type_val = (
+                str(pos["asset_type"]).strip().lower()
+                if pos.get("asset_type") is not None and str(pos["asset_type"]).strip()
+                else None
+            )
+
             rows_to_insert.append(
                 (
                     sym,
-                    float(pos["qty"]),
-                    float(pos["avg_entry_price"]),
-                    float(pos["market_price"]),
-                    float(pos["unrealized_pnl"]),
-                    str(pos["stop_order_id"]) if pos.get("stop_order_id") is not None else None,
-                    float(stop_px_raw) if stop_px_raw is not None else None,
+                    qty_val,
+                    avg_entry_val,
+                    mkt_val,
+                    upnl_val,
+                    raw_stop_id,
+                    stop_px_val,
+                    raw_broker_stop_id,
+                    broker_stop_qty_val,
+                    software_stop_qty_val,
+                    basis_qty_val,
+                    basis_entry_val,
+                    asset_type_val,
                     upd_iso,
                 )
             )
+            normalized_snapshots.append(
+                (
+                    sym,
+                    round(qty_val, 8),
+                    round(avg_entry_val, 6),
+                    round(mkt_val, 6),
+                    round(upnl_val, 4),
+                    raw_stop_id,
+                    round(stop_px_val, 6) if stop_px_val is not None else None,
+                    raw_broker_stop_id,
+                    round(broker_stop_qty_val, 8),
+                    round(software_stop_qty_val, 8),
+                    round(basis_qty_val, 8) if basis_qty_val is not None else None,
+                    round(basis_entry_val, 6) if basis_entry_val is not None else None,
+                    asset_type_val,
+                )
+            )
 
-        with closing(self._connect(isolation_level=None)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute("DELETE FROM live_positions")
-                if rows_to_insert:
-                    conn.executemany(
-                        """
-                        INSERT INTO live_positions (
-                            symbol, qty, avg_entry_price, market_price,
-                            unrealized_pnl, stop_order_id, stop_price, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        rows_to_insert,
+        with self._write_tx() as conn:
+            if skip_if_unchanged:
+                existing_rows = conn.execute(
+                    "SELECT * FROM live_positions ORDER BY symbol ASC"
+                ).fetchall()
+                existing_sig = [
+                    (
+                        str(r["symbol"]),
+                        round(float(r["qty"]), 8),
+                        round(float(r["avg_entry_price"]), 6),
+                        round(float(r["market_price"]), 6),
+                        round(float(r["unrealized_pnl"]), 4),
+                        str(r["stop_order_id"]) if r["stop_order_id"] is not None else None,
+                        round(float(r["stop_price"]), 6) if r["stop_price"] is not None else None,
+                        (
+                            str(r["broker_stop_order_id"])
+                            if "broker_stop_order_id" in r.keys()
+                            and r["broker_stop_order_id"] is not None
+                            else None
+                        ),
+                        round(float(r["broker_stop_qty"]), 8)
+                        if "broker_stop_qty" in r.keys() and r["broker_stop_qty"] is not None
+                        else 0.0,
+                        round(float(r["software_stop_qty"]), 8)
+                        if "software_stop_qty" in r.keys() and r["software_stop_qty"] is not None
+                        else 0.0,
+                        round(float(r["stop_basis_qty"]), 8)
+                        if "stop_basis_qty" in r.keys() and r["stop_basis_qty"] is not None
+                        else None,
+                        round(float(r["stop_basis_avg_entry"]), 6)
+                        if "stop_basis_avg_entry" in r.keys()
+                        and r["stop_basis_avg_entry"] is not None
+                        else None,
+                        (
+                            str(r["asset_type"])
+                            if "asset_type" in r.keys() and r["asset_type"] is not None
+                            else None
+                        ),
                     )
-                conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                    for r in existing_rows
+                ]
+                if existing_sig == sorted(normalized_snapshots, key=lambda x: x[0]):
+                    return len(rows_to_insert)
+
+            conn.execute("DELETE FROM live_positions")
+            if rows_to_insert:
+                conn.executemany(
+                    """
+                    INSERT INTO live_positions (
+                        symbol, qty, avg_entry_price, market_price,
+                        unrealized_pnl, stop_order_id, stop_price,
+                        broker_stop_order_id, broker_stop_qty, software_stop_qty,
+                        stop_basis_qty, stop_basis_avg_entry, asset_type, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
         return len(rows_to_insert)
 
     def get_live_positions(self) -> list[dict[str, Any]]:
@@ -1388,23 +1691,56 @@ class StateDB:
             if self._is_missing_table(exc):
                 return []
             raise
-        return [
-            {
-                "symbol": str(row["symbol"]),
-                "qty": float(row["qty"]),
-                "avg_entry_price": float(row["avg_entry_price"]),
-                "market_price": float(row["market_price"]),
-                "unrealized_pnl": float(row["unrealized_pnl"]),
-                "stop_order_id": (
-                    str(row["stop_order_id"]) if row["stop_order_id"] is not None else None
-                ),
-                "stop_price": (
-                    float(row["stop_price"]) if row["stop_price"] is not None else None
-                ),
-                "updated_at": str(row["updated_at"]),
-            }
-            for row in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            keys = set(row.keys())
+            stop_id = str(row["stop_order_id"]) if row["stop_order_id"] is not None else None
+            out.append(
+                {
+                    "symbol": str(row["symbol"]),
+                    "qty": float(row["qty"]),
+                    "avg_entry_price": float(row["avg_entry_price"]),
+                    "market_price": float(row["market_price"]),
+                    "unrealized_pnl": float(row["unrealized_pnl"]),
+                    "stop_order_id": stop_id,
+                    "stop_price": (
+                        float(row["stop_price"]) if row["stop_price"] is not None else None
+                    ),
+                    "broker_stop_order_id": (
+                        str(row["broker_stop_order_id"])
+                        if "broker_stop_order_id" in keys and row["broker_stop_order_id"] is not None
+                        else (stop_id if stop_id and stop_id != "software" else None)
+                    ),
+                    "broker_stop_qty": (
+                        float(row["broker_stop_qty"])
+                        if "broker_stop_qty" in keys and row["broker_stop_qty"] is not None
+                        else 0.0
+                    ),
+                    "software_stop_qty": (
+                        float(row["software_stop_qty"])
+                        if "software_stop_qty" in keys and row["software_stop_qty"] is not None
+                        else 0.0
+                    ),
+                    "stop_basis_qty": (
+                        float(row["stop_basis_qty"])
+                        if "stop_basis_qty" in keys and row["stop_basis_qty"] is not None
+                        else None
+                    ),
+                    "stop_basis_avg_entry": (
+                        float(row["stop_basis_avg_entry"])
+                        if "stop_basis_avg_entry" in keys
+                        and row["stop_basis_avg_entry"] is not None
+                        else None
+                    ),
+                    "asset_type": (
+                        str(row["asset_type"])
+                        if "asset_type" in keys and row["asset_type"] is not None
+                        else None
+                    ),
+                    "updated_at": str(row["updated_at"]),
+                }
+            )
+        return out
 
     @staticmethod
     def _row_to_snapshot(row: sqlite3.Row) -> dict[str, Any]:
@@ -1715,27 +2051,335 @@ class StateDB:
             for row in rows
         ]
 
+    def upsert_rebalance_run(
+        self,
+        *,
+        run_id: str,
+        daemon_name: str,
+        session_date: str,
+        checkpoint: str,
+        status: str,
+        paused: bool = False,
+        proposed_count: int = 0,
+        approved_count: int = 0,
+        filled_count: int = 0,
+        failed_orders_count: int = 0,
+        gated_count: int = 0,
+        transient_risk_reject_count: int = 0,
+        errors: Sequence[str] = (),
+        started_at: datetime | str | None = None,
+        updated_at: datetime | str | None = None,
+    ) -> None:
+        clean_run = run_id.strip()
+        clean_daemon = daemon_name.strip()
+        clean_date = session_date.strip()
+        clean_ckpt = checkpoint.strip()
+        if not clean_run or not clean_daemon or not clean_date:
+            raise ValueError("run_id, daemon_name, and session_date must be non-empty")
+        dt_sess = datetime.fromisoformat(f"{clean_date}T00:00:00").date()
+        start_iso = _coerce_ts_iso(started_at)
+        upd_iso = _coerce_ts_iso(updated_at)
+        errs_json = json.dumps([str(e)[:500] for e in errors[:50]])
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO rebalance_runs (
+                    run_id, daemon_name, session_date, checkpoint, year, month, status,
+                    paused, proposed_count, approved_count, filled_count,
+                    failed_orders_count, gated_count, transient_risk_reject_count,
+                    errors_json, started_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status = excluded.status,
+                    paused = excluded.paused,
+                    proposed_count = excluded.proposed_count,
+                    approved_count = excluded.approved_count,
+                    filled_count = excluded.filled_count,
+                    failed_orders_count = excluded.failed_orders_count,
+                    gated_count = excluded.gated_count,
+                    transient_risk_reject_count = excluded.transient_risk_reject_count,
+                    errors_json = excluded.errors_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_run,
+                    clean_daemon,
+                    clean_date,
+                    clean_ckpt,
+                    dt_sess.year,
+                    dt_sess.month,
+                    status.strip().lower(),
+                    int(bool(paused)),
+                    int(proposed_count),
+                    int(approved_count),
+                    int(filled_count),
+                    int(failed_orders_count),
+                    int(gated_count),
+                    int(transient_risk_reject_count),
+                    errs_json,
+                    start_iso,
+                    upd_iso,
+                ),
+            )
+
+    def upsert_execution_intent(
+        self,
+        *,
+        intent_id: str,
+        run_id: str,
+        session_date: str,
+        checkpoint: str,
+        symbol: str,
+        pass_num: int,
+        side: str,
+        is_risk_reducing: bool,
+        requested_qty: float,
+        pre_trade_broker_qty: float | None,
+        limit_client_order_id: str,
+        fallback_client_order_id: str,
+        limit_filled_qty: float = 0.0,
+        fallback_filled_qty: float = 0.0,
+        state: str = "planned",
+        error_message: str | None = None,
+        created_at: datetime | str | None = None,
+        updated_at: datetime | str | None = None,
+    ) -> None:
+        cr_iso = _coerce_ts_iso(created_at)
+        upd_iso = _coerce_ts_iso(updated_at)
+        clean_err = error_message.strip()[:1000] if error_message and error_message.strip() else None
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO execution_intents (
+                    intent_id, run_id, session_date, checkpoint, symbol, pass_num,
+                    side, is_risk_reducing, requested_qty, pre_trade_broker_qty,
+                    limit_client_order_id, fallback_client_order_id,
+                    limit_filled_qty, fallback_filled_qty, state, error_message,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(limit_client_order_id) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    pre_trade_broker_qty = COALESCE(
+                        execution_intents.pre_trade_broker_qty, excluded.pre_trade_broker_qty
+                    ),
+                    requested_qty = excluded.requested_qty,
+                    limit_filled_qty = MAX(execution_intents.limit_filled_qty, excluded.limit_filled_qty),
+                    fallback_filled_qty = MAX(
+                        execution_intents.fallback_filled_qty, excluded.fallback_filled_qty
+                    ),
+                    state = CASE
+                        WHEN excluded.state = 'planned'
+                            AND execution_intents.state IN (
+                                'canceled_awaiting_fallback',
+                                'submitted',
+                                'completed'
+                            )
+                        THEN execution_intents.state
+                        ELSE excluded.state
+                    END,
+                    error_message = CASE
+                        WHEN excluded.state = 'planned'
+                            AND execution_intents.state IN (
+                                'canceled_awaiting_fallback',
+                                'submitted',
+                                'completed'
+                            )
+                        THEN execution_intents.error_message
+                        ELSE excluded.error_message
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    intent_id.strip(),
+                    run_id.strip(),
+                    session_date.strip(),
+                    checkpoint.strip(),
+                    symbol.strip().upper(),
+                    int(pass_num),
+                    side.strip().lower(),
+                    int(bool(is_risk_reducing)),
+                    float(requested_qty),
+                    float(pre_trade_broker_qty) if pre_trade_broker_qty is not None else None,
+                    limit_client_order_id.strip(),
+                    fallback_client_order_id.strip(),
+                    float(limit_filled_qty),
+                    float(fallback_filled_qty),
+                    state.strip().lower(),
+                    clean_err,
+                    cr_iso,
+                    upd_iso,
+                ),
+            )
+
+    def get_execution_intent_by_limit_cid(
+        self, limit_client_order_id: str
+    ) -> dict[str, Any] | None:
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT * FROM execution_intents WHERE limit_client_order_id = ?",
+                    (limit_client_order_id.strip(),),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if self._is_missing_table(exc):
+                return None
+            raise
+        if row is None:
+            return None
+        return {
+            "intent_id": str(row["intent_id"]),
+            "run_id": str(row["run_id"]),
+            "session_date": str(row["session_date"]),
+            "checkpoint": str(row["checkpoint"]),
+            "symbol": str(row["symbol"]),
+            "pass_num": int(row["pass_num"]),
+            "side": str(row["side"]),
+            "is_risk_reducing": bool(row["is_risk_reducing"]),
+            "requested_qty": float(row["requested_qty"]),
+            "pre_trade_broker_qty": (
+                float(row["pre_trade_broker_qty"])
+                if row["pre_trade_broker_qty"] is not None
+                else None
+            ),
+            "limit_client_order_id": str(row["limit_client_order_id"]),
+            "fallback_client_order_id": str(row["fallback_client_order_id"]),
+            "limit_filled_qty": float(row["limit_filled_qty"]),
+            "fallback_filled_qty": float(row["fallback_filled_qty"]),
+            "state": str(row["state"]),
+            "error_message": str(row["error_message"]) if row["error_message"] else None,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def upsert_known_asset_metadata(
+        self,
+        universe: Sequence[UniverseSymbol],
+        *,
+        verified_source: str = "universe",
+        updated_at: datetime | str | None = None,
+    ) -> int:
+        if not universe:
+            return 0
+        upd_iso = _coerce_ts_iso(updated_at)
+        rows = [
+            (
+                u.symbol.strip().upper(),
+                u.asset_type.value,
+                u.sector.strip() or "Unknown",
+                verified_source.strip(),
+                upd_iso,
+            )
+            for u in universe
+        ]
+        with self._write_tx() as conn:
+            conn.executemany(
+                """
+                INSERT INTO known_asset_metadata (
+                    symbol, asset_type, sector, verified_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    asset_type = excluded.asset_type,
+                    sector = excluded.sector,
+                    verified_source = excluded.verified_source,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_known_asset_metadata(self, symbol: str) -> dict[str, str] | None:
+        clean_sym = symbol.strip().upper()
+        if not clean_sym:
+            return None
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT * FROM known_asset_metadata WHERE symbol = ?",
+                    (clean_sym,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if self._is_missing_table(exc):
+                return None
+            raise
+        if row is None:
+            return None
+        return {
+            "symbol": str(row["symbol"]),
+            "asset_type": str(row["asset_type"]),
+            "sector": str(row["sector"]),
+            "verified_source": str(row["verified_source"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _is_clean_rebalance_details(details: Mapping[str, Any]) -> bool:
+        status = details.get("status")
+        if status is not None and str(status).lower() not in {"completed", "no_trades", "ok", "success"}:
+            return False
+        if bool(details.get("paused", False)):
+            return False
+        if int(details.get("proposed_count", 0)) > 0 and int(details.get("approved_count", 0)) == 0:
+            return False
+        if int(details.get("failed_orders_count", 0)) > 0:
+            return False
+        if int(details.get("gated_count", 0)) > 0:
+            return False
+        if int(details.get("transient_risk_reject_count", 0)) > 0:
+            return False
+        raw_errors = details.get("errors")
+        if isinstance(raw_errors, list) and len(raw_errors) > 0:
+            return False
+        return True
+
     def has_session_rebalance_completed(self, session_date: str, checkpoint: str) -> bool:
         target_date = session_date.strip()
         target_ckpt = checkpoint.strip()
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
-                """
-                SELECT details_json
-                FROM daemon_events
-                WHERE event_type = 'rebalance'
-                ORDER BY timestamp DESC, id DESC
-                """
-            ).fetchall()
+        try:
+            with closing(self._connect()) as conn:
+                run_row = None
+                try:
+                    run_row = conn.execute(
+                        """
+                        SELECT 1
+                        FROM rebalance_runs
+                        WHERE session_date = ?
+                          AND checkpoint = ?
+                          AND status IN ('completed', 'no_trades', 'ok', 'success')
+                          AND paused = 0
+                          AND failed_orders_count = 0
+                          AND gated_count = 0
+                          AND transient_risk_reject_count = 0
+                          AND (proposed_count = 0 OR approved_count > 0)
+                          AND errors_json = '[]'
+                        LIMIT 1
+                        """,
+                        (target_date, target_ckpt),
+                    ).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if not self._is_missing_table(exc):
+                        raise
+                if run_row is not None:
+                    return True
+                rows = conn.execute(
+                    """
+                    SELECT details_json
+                    FROM daemon_events
+                    WHERE event_type = 'rebalance'
+                    ORDER BY timestamp DESC, id DESC
+                    """
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if self._is_missing_table(exc):
+                return False
+            raise
         for row in rows:
             details = json.loads(str(row["details_json"]))
             if (
                 str(details.get("session_date", "")) == target_date
                 and str(details.get("checkpoint", "")) == target_ckpt
+                and self._is_clean_rebalance_details(details)
             ):
-                status = details.get("status")
-                if status is None or str(status).lower() in {"completed", "ok", "success"}:
-                    return True
+                return True
         return False
 
     def has_month_rebalance_completed(
@@ -1750,6 +2394,52 @@ class StateDB:
         excl = exclude_session_date.strip() if exclude_session_date else None
         try:
             with closing(self._connect()) as conn:
+                run_row = None
+                try:
+                    if excl is not None:
+                        run_row = conn.execute(
+                            """
+                            SELECT 1
+                            FROM rebalance_runs
+                            WHERE daemon_name = ?
+                              AND year = ?
+                              AND month = ?
+                              AND session_date != ?
+                              AND status IN ('completed', 'no_trades', 'ok', 'success')
+                              AND paused = 0
+                              AND failed_orders_count = 0
+                              AND gated_count = 0
+                              AND transient_risk_reject_count = 0
+                              AND (proposed_count = 0 OR approved_count > 0)
+                              AND errors_json = '[]'
+                            LIMIT 1
+                            """,
+                            (clean_daemon, int(year), int(month), excl),
+                        ).fetchone()
+                    else:
+                        run_row = conn.execute(
+                            """
+                            SELECT 1
+                            FROM rebalance_runs
+                            WHERE daemon_name = ?
+                              AND year = ?
+                              AND month = ?
+                              AND status IN ('completed', 'no_trades', 'ok', 'success')
+                              AND paused = 0
+                              AND failed_orders_count = 0
+                              AND gated_count = 0
+                              AND transient_risk_reject_count = 0
+                              AND (proposed_count = 0 OR approved_count > 0)
+                              AND errors_json = '[]'
+                            LIMIT 1
+                            """,
+                            (clean_daemon, int(year), int(month)),
+                        ).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if not self._is_missing_table(exc):
+                        raise
+                if run_row is not None:
+                    return True
                 rows = conn.execute(
                     """
                     SELECT details_json
@@ -1766,15 +2456,7 @@ class StateDB:
 
         for row in rows:
             details = json.loads(str(row["details_json"]))
-            status = details.get("status")
-            if status is not None and str(status).lower() not in {"completed", "ok", "success"}:
-                continue
-            if bool(details.get("paused", False)):
-                continue
-            if (
-                int(details.get("proposed_count", 0)) > 0
-                and int(details.get("approved_count", 0)) == 0
-            ):
+            if not self._is_clean_rebalance_details(details):
                 continue
             last_session = str(details.get("session_date", "")).strip()
             if not last_session or (excl is not None and last_session == excl):
@@ -1793,43 +2475,51 @@ class StateDB:
         *,
         now_utc: datetime | None = None,
     ) -> dict[str, int]:
-        """Prune old non-rebalance daemon_events and old portfolio_snapshots."""
+        """Prune old non-rebalance daemon_events, portfolio_snapshots, and news_articles."""
         if keep_days < 1:
             raise ValueError("keep_days must be >= 1")
         ref_now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
         cutoff_iso = _dt_to_iso(ref_now - timedelta(days=keep_days))
-        with closing(self._connect()) as conn:
-            with conn:
-                ev_cur = conn.execute(
-                    """
-                    DELETE FROM daemon_events
-                    WHERE timestamp < ?
-                      AND event_type != 'rebalance'
-                    """,
-                    (cutoff_iso,),
-                )
-                snap_cur = conn.execute(
-                    """
-                    DELETE FROM portfolio_snapshots
-                    WHERE timestamp < ?
-                      AND id != (SELECT MIN(id) FROM portfolio_snapshots)
-                      AND id != COALESCE(
-                          (
-                              SELECT id
-                              FROM portfolio_snapshots
-                              WHERE gross_exposure > 0.0
-                              ORDER BY timestamp ASC, id ASC
-                              LIMIT 1
-                          ),
-                          -1
-                      )
-                    """,
-                    (cutoff_iso,),
-                )
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        with self._write_tx() as conn:
+            ev_cur = conn.execute(
+                """
+                DELETE FROM daemon_events
+                WHERE timestamp < ?
+                  AND event_type != 'rebalance'
+                """,
+                (cutoff_iso,),
+            )
+            snap_cur = conn.execute(
+                """
+                DELETE FROM portfolio_snapshots
+                WHERE timestamp < ?
+                  AND id != (SELECT MIN(id) FROM portfolio_snapshots)
+                  AND id != COALESCE(
+                      (
+                          SELECT id
+                          FROM portfolio_snapshots
+                          WHERE gross_exposure > 0.0
+                          ORDER BY timestamp ASC, id ASC
+                          LIMIT 1
+                      ),
+                      -1
+                  )
+                """,
+                (cutoff_iso,),
+            )
+            news_cur = conn.execute(
+                """
+                DELETE FROM news_articles
+                WHERE published_at < ?
+                """,
+                (cutoff_iso,),
+            )
+            conn.execute("COMMIT")
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
         return {
             "daemon_events": int(ev_cur.rowcount),
             "portfolio_snapshots": int(snap_cur.rowcount),
+            "news_articles": int(news_cur.rowcount),
         }
 
     def upsert_daemon_heartbeat(
@@ -1879,9 +2569,10 @@ class StateDB:
         }
 
     def count_unscored_news(self, scorer_model: str | None = None) -> int:
-        """Return the exact count of unscored (or mismatched-model) news articles."""
+        """Return the count of unscored (or lower-tier-scored) news articles."""
+        clean_model = scorer_model.strip() if scorer_model is not None else None
         with closing(self._connect()) as conn:
-            if scorer_model is not None:
+            if clean_model and clean_model != "lexicon-v1":
                 row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt
@@ -1890,11 +2581,17 @@ class StateDB:
                        OR scorer_model IS NULL
                        OR scorer_model != ?
                     """,
-                    (scorer_model,),
+                    (clean_model,),
                 ).fetchone()
             else:
+                # Baseline lexicon-v1 must not treat higher-tier (e.g. FinBERT) scores as unscored
                 row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM news_articles WHERE sentiment_score IS NULL"
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM news_articles
+                    WHERE sentiment_score IS NULL
+                       OR scorer_model IS NULL
+                    """
                 ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 

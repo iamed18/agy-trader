@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import gc
 import logging
 import os
@@ -26,12 +27,53 @@ NY_TZ = ZoneInfo("America/New_York")
 logger = structlog.get_logger(__name__)
 
 
+class _MachTaskBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("virtual_size", ctypes.c_uint64),
+        ("resident_size", ctypes.c_uint64),
+        ("resident_size_max", ctypes.c_uint64),
+        ("user_time_sec", ctypes.c_int32),
+        ("user_time_usec", ctypes.c_int32),
+        ("system_time_sec", ctypes.c_int32),
+        ("system_time_usec", ctypes.c_int32),
+        ("policy", ctypes.c_int32),
+        ("suspend_count", ctypes.c_int32),
+    ]
+
+
 def get_process_rss_mb() -> float:
-    """Return current process maximum RSS in megabytes (cross-platform macOS/Linux)."""
+    """Return peak process RSS in megabytes (cross-platform macOS/Linux)."""
     maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if sys.platform == "darwin":
         return round(maxrss / (1024.0 * 1024.0), 2)
     return round(maxrss / 1024.0, 2)
+
+
+def get_current_rss_mb() -> float:
+    """Return current process resident set size in megabytes (macOS/Linux)."""
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            task = ctypes.c_uint32(libc.mach_task_self())
+            info = _MachTaskBasicInfo()
+            count = ctypes.c_uint32(ctypes.sizeof(info) // 4)
+            # MACH_TASK_BASIC_INFO = 20
+            kr = libc.task_info(task, ctypes.c_int(20), ctypes.byref(info), ctypes.byref(count))
+            if kr == 0 and info.resident_size > 0:
+                return round(float(info.resident_size) / (1024.0 * 1024.0), 2)
+        except OSError:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            parts = Path("/proc/self/statm").read_text(encoding="ascii").split()
+            if len(parts) >= 2:
+                rss_bytes = int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
+                if rss_bytes > 0:
+                    return round(float(rss_bytes) / (1024.0 * 1024.0), 2)
+        except (OSError, ValueError):
+            pass
+
+    return get_process_rss_mb()
 
 
 def is_us_market_open_fallback(now_utc: datetime) -> bool:
@@ -258,11 +300,12 @@ class DaemonRunner(ABC):
         now_utc: datetime | None = None,
     ) -> None:
         """Persist bounded daemon heartbeat including pid and peak/current RSS MB."""
-        rss_mb = get_process_rss_mb()
+        rss_mb = get_current_rss_mb()
+        peak_rss_mb = get_process_rss_mb()
         payload = {
             "pid": os.getpid(),
             "rss_mb": rss_mb,
-            "peak_rss_mb": rss_mb,
+            "peak_rss_mb": peak_rss_mb,
             **(details or {}),
         }
         self.db.upsert_daemon_heartbeat(
@@ -284,7 +327,7 @@ class DaemonRunner(ABC):
     def run_once(self, now_utc: datetime | None = None) -> dict[str, Any]:
         """Execute one deterministic daemon cycle."""
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> None:  # noqa: B027 - optional subclass cleanup hook
         """Release owned resources on shutdown."""
 
     def _wait_interval(self, seconds: float) -> None:

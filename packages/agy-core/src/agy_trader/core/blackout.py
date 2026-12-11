@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -37,6 +37,11 @@ _SYMBOL_TO_GROUP: dict[str, frozenset[str]] = {
 
 def _canonical_share_class(symbol: str) -> str:
     return symbol.strip().upper().replace("-", ".")
+
+
+_CANONICAL_TO_GROUP: dict[str, frozenset[str]] = {
+    _canonical_share_class(sym): grp for grp in ISSUER_SHARE_CLASS_GROUPS for sym in grp
+}
 
 
 class BlackoutParseError(ValueError):
@@ -77,11 +82,21 @@ class BlackoutResolution(BaseModel):
     def active(self) -> bool:
         return self.halted or bool(self.frozen_symbols)
 
-    def to_status_dict(self) -> dict[str, Any]:
+    def to_status_dict(self, *, include_raw: bool = False) -> dict[str, Any]:
+        if include_raw:
+            raw_period = self.raw_blackout_period
+            raw_syms = list(self.raw_symbols)
+        else:
+            raw_period = (
+                "<redacted>"
+                if (self.active or self.halted or bool(self.raw_blackout_period))
+                else ""
+            )
+            raw_syms = []
         return {
             "active": self.active,
-            "raw_blackout_period": self.raw_blackout_period,
-            "raw_symbols": list(self.raw_symbols),
+            "raw_blackout_period": raw_period,
+            "raw_symbols": raw_syms,
             "direct_frozen_symbols": sorted(self.direct_frozen_symbols),
             "etf_frozen_symbols": sorted(self.etf_frozen_symbols),
             "frozen_symbols": sorted(self.frozen_symbols),
@@ -93,10 +108,28 @@ class BlackoutResolution(BaseModel):
         }
 
 
+def redact_blackout_status(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a blackout status dict with raw .env fields scrubbed."""
+    out = dict(payload)
+    has_secret = bool(out.get("active") or out.get("halted") or out.get("raw_blackout_period"))
+    if "raw_blackout_period" in out or has_secret:
+        out["raw_blackout_period"] = "<redacted>" if has_secret else ""
+    if "raw_symbols" in out or has_secret:
+        out["raw_symbols"] = []
+    return out
+
+
 def issuer_share_class_group(symbol: str) -> frozenset[str]:
     """Return the share-class equivalence group for a symbol (or singleton)."""
     clean = symbol.strip().upper()
-    return _SYMBOL_TO_GROUP.get(clean, frozenset({clean}))
+    if clean in _SYMBOL_TO_GROUP:
+        return _SYMBOL_TO_GROUP[clean]
+    canon = _canonical_share_class(clean)
+    if canon in _CANONICAL_TO_GROUP:
+        return _CANONICAL_TO_GROUP[canon]
+    if "." in canon:
+        return frozenset({clean, canon, canon.replace(".", "-")})
+    return frozenset({clean})
 
 
 def expand_share_class_symbols(symbols: Iterable[str]) -> frozenset[str]:
@@ -278,10 +311,10 @@ def resolve_live_blackout(
             raw,
             f"Failed to load universe metadata for ETF blackout verification: {universe_error}",
         )
-    if not any(u.asset_type == AssetType.etf for u in universe):
+    if not universe:
         return _halted_resolution(
             raw,
-            "Failed to load universe metadata for ETF blackout verification: no ETF symbols in universe",
+            "Failed to load universe metadata for ETF blackout verification: empty universe",
         )
 
     direct_frozen = expand_share_class_symbols(raw_symbols)
@@ -362,10 +395,15 @@ def resolve_live_blackout(
         best_conservative = 0.0
         best_group: frozenset[str] = restricted_groups[0]
 
+        canonical_holdings: dict[str, float] = {}
+        for h_sym, h_weight in holdings.items():
+            c_sym = _canonical_share_class(h_sym)
+            canonical_holdings[c_sym] = canonical_holdings.get(c_sym, 0.0) + float(h_weight)
+
         for grp in restricted_groups:
-            observed = sum(holdings.get(h, 0.0) for h in grp)
             canonical_group = {_canonical_share_class(c) for c in grp}
-            present_canonical = {_canonical_share_class(h) for h in holdings if h in grp}
+            observed = sum(canonical_holdings.get(c, 0.0) for c in canonical_group)
+            present_canonical = {c for c in canonical_group if c in canonical_holdings}
             missing_count = len(canonical_group) - len(present_canonical)
             missing_bound = min(missing_count * min_top_weight, unaccounted)
             if holdings_count >= 1 and (observed > 0.0 or holdings_count < 10):
@@ -414,11 +452,22 @@ def resolve_live_blackout(
 
     universe_symbols_set = {u.symbol for u in universe}
     all_frozen_set = set(direct_frozen) | etf_frozen
+    direct_canonical_set = {_canonical_share_class(sym) for sym in direct_frozen}
     for raw_obs in observed_broker_symbols:
         obs_sym = raw_obs.strip().upper()
         if not obs_sym:
             continue
+        if _canonical_share_class(obs_sym) in direct_canonical_set:
+            all_frozen_set.add(obs_sym)
+            continue
         if obs_sym not in universe_symbols_set and obs_sym not in all_frozen_set:
+            known = db.get_known_asset_metadata(obs_sym) if db is not None else None
+            if (
+                known is not None
+                and known.get("verified_source") == "universe"
+                and known.get("asset_type") == AssetType.equity.value
+            ):
+                continue
             all_frozen_set.add(obs_sym)
             has_warnings = True
             warnings.append(f"{obs_sym}: out_of_universe_unverified_during_blackout")

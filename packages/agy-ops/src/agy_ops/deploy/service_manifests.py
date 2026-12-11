@@ -40,8 +40,8 @@ DEFAULT_SERVICE_SPECS: tuple[ServiceSpec, ...] = (
         name="dashboard",
         label="com.agytrader.dashboard",
         daemon_arg="dashboard",
-        description="agy-trader Read-Only Portfolio Dashboard (0.0.0.0:8080, LAN)",
-        extra_args=("--host", "0.0.0.0", "--port", "8080"),
+        description="agy-trader Read-Only Portfolio Dashboard (127.0.0.1:8080)",
+        extra_args=("--host", "127.0.0.1", "--port", "8080"),
     ),
 )
 
@@ -82,6 +82,7 @@ def render_launchd_plist(
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": int(spec.throttle_interval),
+        "ExitTimeOut": 120,
     }
     if log_dir is not None:
         logs = Path(log_dir)
@@ -128,6 +129,7 @@ def write_service_manifests(
     *,
     repo_root: Path,
     username: str | None = None,
+    log_dir: Path | None = DEFAULT_LAUNCHD_LOG_DIR,
 ) -> list[Path]:
     """Generate and write all 4 service manifest files for the given OS target."""
     resolved_user = username or getpass.getuser()
@@ -137,7 +139,9 @@ def write_service_manifests(
     for spec in DEFAULT_SERVICE_SPECS:
         if target == "macos":
             filename = f"{spec.label}.plist"
-            content = render_launchd_plist(spec, repo_root=repo_root, username=resolved_user)
+            content = render_launchd_plist(
+                spec, repo_root=repo_root, username=resolved_user, log_dir=log_dir
+            )
         elif target == "systemd":
             filename = f"agytrader-{spec.name}.service"
             content = render_systemd_unit(spec, repo_root=repo_root, username=resolved_user)

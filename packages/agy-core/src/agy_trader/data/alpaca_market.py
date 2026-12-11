@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, time, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -11,12 +12,17 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-from agy_trader.core.calendar import is_nyse_trading_day, nyse_rth_close_cutoff_et
+from agy_trader.core.calendar import (
+    is_nyse_trading_day,
+    nyse_rth_close_cutoff_et,
+    nyse_rth_close_et,
+)
 from agy_trader.core.models import ensure_utc
 from agy_trader.data.providers import MarketDataProvider
 from agy_trader.storage.parquet_store import CANONICAL_BAR_COLUMNS
 
 NY_TZ = ZoneInfo("America/New_York")
+logger = logging.getLogger(__name__)
 
 _TIMEFRAME_DELTAS: dict[str, timedelta] = {
     "1m": timedelta(minutes=1),
@@ -100,10 +106,12 @@ class AlpacaMarketDataProvider(MarketDataProvider):
         feed: Literal["iex", "sip"] = "iex",
         batch_size: int = 25,
         client: StockHistoricalDataClient | None = None,
+        historical_daily_feed: Literal["sip", "iex", "auto"] = "auto",
     ) -> None:
         self.api_key = api_key
         self.secret_key = secret_key
         self.feed: Literal["iex", "sip"] = feed
+        self.historical_daily_feed: Literal["sip", "iex", "auto"] = historical_daily_feed
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         self.batch_size = batch_size
@@ -135,7 +143,15 @@ class AlpacaMarketDataProvider(MarketDataProvider):
 
         canonical_tf = _canonical_timeframe(timeframe)
         alpaca_tf = _parse_timeframe(canonical_tf)
-        feed_enum = self._data_feed()
+        default_feed = self._data_feed()
+        feed_enum = default_feed
+        if canonical_tf == "1d":
+            if self.historical_daily_feed == "sip":
+                feed_enum = DataFeed.SIP
+            elif self.historical_daily_feed == "iex":
+                feed_enum = DataFeed.IEX
+            elif end_utc <= datetime.now(UTC) - timedelta(minutes=16):
+                feed_enum = DataFeed.SIP
         results: dict[str, pd.DataFrame] = {
             sym: _empty_canonical_frame() for sym in clean_symbols
         }
@@ -163,7 +179,34 @@ class AlpacaMarketDataProvider(MarketDataProvider):
                 adjustment=Adjustment.ALL,
                 feed=feed_enum,
             )
-            response = self._client.get_stock_bars(request)
+            try:
+                response = self._client.get_stock_bars(request)
+            except Exception as exc:
+                err_txt = str(exc).lower()
+                if feed_enum != default_feed and (
+                    "sip" in err_txt
+                    or "subscription" in err_txt
+                    or "forbidden" in err_txt
+                    or "403" in err_txt
+                    or "not authorized" in err_txt
+                ):
+                    logger.warning(
+                        "Historical %s daily feed unavailable (%s); falling back to %s",
+                        feed_enum,
+                        exc,
+                        default_feed,
+                    )
+                    fallback_request = StockBarsRequest(
+                        symbol_or_symbols=batch,
+                        timeframe=alpaca_tf,
+                        start=request_start,
+                        end=end_utc,
+                        adjustment=Adjustment.ALL,
+                        feed=default_feed,
+                    )
+                    response = self._client.get_stock_bars(fallback_request)
+                else:
+                    raise
             raw_data = getattr(response, "data", response)
             if not isinstance(raw_data, dict):
                 continue
@@ -204,7 +247,7 @@ class AlpacaMarketDataProvider(MarketDataProvider):
                         continue
                     ny_dates = df["timestamp"].dt.tz_convert(NY_TZ).dt.date
                     close_timestamps = [
-                        datetime.combine(d, time(16, 0), tzinfo=NY_TZ).astimezone(UTC)
+                        datetime.combine(d, nyse_rth_close_et(d), tzinfo=NY_TZ).astimezone(UTC)
                         for d in ny_dates
                     ]
                     df["timestamp"] = pd.DatetimeIndex(close_timestamps, tz="UTC")

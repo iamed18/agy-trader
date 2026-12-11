@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hmac
 import ipaddress
+import os
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,9 +21,19 @@ from agy_ops.reporting.digests import (
     select_benchmark_session_snapshots,
     select_portfolio_session_snapshots,
 )
-from agy_trader.core.blackout import load_universe_for_blackout, resolve_live_blackout
+from agy_trader.core.blackout import (
+    load_universe_for_blackout,
+    redact_blackout_status,
+    resolve_live_blackout,
+)
 from agy_trader.core.calendar import is_nyse_rth_timestamp
-from agy_trader.core.config import AppConfig, EnvSettings, load_app_config, load_universe
+from agy_trader.core.config import (
+    AppConfig,
+    EnvSettings,
+    load_app_config,
+    load_universe,
+    resolve_repo_env_file,
+)
 from agy_trader.core.models import AssetType, ControlDials, ensure_utc
 from agy_trader.storage.db import StateDB
 from agy_trader.storage.parquet_store import ParquetBarStore
@@ -68,6 +81,25 @@ def is_lan_client_host(host: str | None) -> bool:
     if isinstance(addr, ipaddress.IPv4Address):
         return any(addr in net for net in _LAN_V4_NETWORKS)
     return any(addr in net for net in _LAN_V6_NETWORKS)
+
+
+def is_allowed_host_header(raw_host: str | None) -> bool:
+    """Block DNS-rebinding by rejecting non-localhost/non-LAN DNS hostnames in HTTP Host."""
+    if not raw_host:
+        return False
+    h = raw_host.strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        if end == -1:
+            return False
+        host_only = h[1:end]
+    elif h.count(":") == 1:
+        host_only = h.split(":", 1)[0]
+    else:
+        host_only = h
+    if host_only in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}:
+        return True
+    return is_lan_client_host(host_only)
 
 
 def validate_dashboard_host(host: str) -> str:
@@ -143,20 +175,42 @@ def _build_dashboard_execution_health(
     }
 
 
+def _scrub_blackout_payload(obj: Any) -> Any:
+    """Recursively redact any blackout dict containing raw .env fields."""
+    if isinstance(obj, list):
+        return [_scrub_blackout_payload(item) for item in obj]
+    if isinstance(obj, dict):
+        cleaned = {k: _scrub_blackout_payload(v) for k, v in obj.items()}
+        if "raw_blackout_period" in cleaned or "raw_symbols" in cleaned:
+            cleaned = redact_blackout_status(cleaned)
+        return cleaned
+    return obj
+
+
 def _resolve_dashboard_blackout(config_dir: Path, db: StateDB | None) -> dict[str, Any]:
     settings = EnvSettings()
     universe, universe_error = load_universe_for_blackout(config_dir)
-    env_path = Path(".env")
-    obs = [p["symbol"] for p in db.get_live_positions()] if db is not None else ()
-    return resolve_live_blackout(
-        env_file=env_path if env_path.exists() else None,
-        require_env_file=env_path.exists(),
-        fallback_raw=settings.blackout_period,
-        db=db,
-        universe=universe,
-        universe_error=universe_error,
-        observed_broker_symbols=obs,
-    ).to_status_dict()
+    env_path, req_env = resolve_repo_env_file(config_dir=config_dir)
+    obs: list[str] = []
+    if db is not None:
+        obs.extend(p["symbol"] for p in db.get_live_positions())
+        obs.extend(
+            str(o["symbol"])
+            for o in db.get_recent_live_orders(limit=200)
+            if str(o.get("status", "")).lower()
+            in {"new", "accepted", "pending_new", "partially_filled", "held", "accepted_for_bidding"}
+        )
+    return redact_blackout_status(
+        resolve_live_blackout(
+            env_file=env_path,
+            require_env_file=req_env,
+            fallback_raw=settings.blackout_period,
+            db=db,
+            universe=universe,
+            universe_error=universe_error,
+            observed_broker_symbols=obs,
+        ).to_status_dict()
+    )
 
 
 def _count_parquet_symbols(data_dir: Path) -> int:
@@ -184,6 +238,38 @@ def create_dashboard_app(
     """Create a strictly read-only FastAPI dashboard application."""
     resolved_data = Path(data_dir)
     resolved_config = Path(config_dir)
+    ttl_cache: dict[str, tuple[float, Any, Any]] = {}
+
+    def _data_sig() -> tuple[int, int]:
+        db_file = resolved_data / "state.db"
+        wal_file = resolved_data / "state.db-wal"
+        db_m = db_file.stat().st_mtime_ns if db_file.exists() else 0
+        wal_m = wal_file.stat().st_mtime_ns if wal_file.exists() else 0
+        return (db_m, wal_m)
+
+    def _cached_wal_integrity(db: StateDB) -> tuple[bool, str]:
+        sig = _data_sig()
+        now_m = time.monotonic()
+        entry = ttl_cache.get("wal")
+        if entry is not None and entry[1] == sig and (now_m - entry[0]) < 15.0:
+            return entry[2]
+        res = db.check_wal_integrity()
+        ttl_cache["wal"] = (now_m, sig, res)
+        return res
+
+    def _cached_bar_store_cache() -> tuple[ParquetBarStore | None, dict[str, Any]]:
+        bars_1d_dir = resolved_data / "parquet" / "bars_1d"
+        if not bars_1d_dir.exists():
+            return None, {}
+        dir_m = bars_1d_dir.stat().st_mtime_ns
+        now_m = time.monotonic()
+        entry = ttl_cache.get("bars")
+        if entry is not None and entry[1] == dir_m and (now_m - entry[0]) < 15.0:
+            return entry[2]
+        store = ParquetBarStore(resolved_data / "parquet")
+        bar_cache: dict[str, Any] = {}
+        ttl_cache["bars"] = (now_m, dir_m, (store, bar_cache))
+        return store, bar_cache
 
     app = FastAPI(
         title="agy-trader Ops Dashboard",
@@ -202,6 +288,33 @@ def create_dashboard_app(
                 return PlainTextResponse(
                     "Forbidden: dashboard access is restricted to localhost and private LAN clients",
                     status_code=403,
+                    headers=SECURITY_HEADERS,
+                )
+            host_hdr = request.headers.get("host")
+            host_only = (host_hdr or "").strip().lower().split(":", 1)[0]
+            server_info = request.scope.get("server")
+            is_testclient_host = (
+                isinstance(server_info, (tuple, list))
+                and len(server_info) >= 1
+                and str(server_info[0]).lower() == "testserver"
+                and host_only == "testserver"
+            )
+            if not is_testclient_host and not is_allowed_host_header(host_hdr):
+                return PlainTextResponse(
+                    "Forbidden: unrecognized Host header",
+                    status_code=403,
+                    headers=SECURITY_HEADERS,
+                )
+        expected_tok = os.environ.get("AGY_DASHBOARD_TOKEN", "").strip()
+        if expected_tok:
+            auth_hdr = request.headers.get("authorization", "")
+            bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            alt_tok = request.headers.get("x-agy-token", "").strip()
+            provided = bearer_tok or alt_tok
+            if not provided or not hmac.compare_digest(provided, expected_tok):
+                return PlainTextResponse(
+                    "Unauthorized: missing or invalid dashboard token",
+                    status_code=401,
                     headers=SECURITY_HEADERS,
                 )
         response: Response = await call_next(request)
@@ -252,6 +365,10 @@ def create_dashboard_app(
                 "spmo_daily_return_pct": None,
                 "qmom_daily_return_pct": None,
                 "control_dials": dials.model_dump(mode="json"),
+                "risk_limits": {
+                    "daily_loss_halt_pct": round(app_cfg.risk.daily_loss_halt_pct * 100.0, 2),
+                    "max_drawdown_halt_pct": round(app_cfg.risk.max_drawdown_halt_pct * 100.0, 2),
+                },
                 "blackout": blackout,
                 "execution_health": execution_health,
             }
@@ -286,6 +403,10 @@ def create_dashboard_app(
                 "spmo_daily_return_pct": None,
                 "qmom_daily_return_pct": None,
                 "control_dials": dials.model_dump(mode="json"),
+                "risk_limits": {
+                    "daily_loss_halt_pct": round(app_cfg.risk.daily_loss_halt_pct * 100.0, 2),
+                    "max_drawdown_halt_pct": round(app_cfg.risk.max_drawdown_halt_pct * 100.0, 2),
+                },
                 "blackout": blackout,
                 "execution_health": execution_health,
             }
@@ -313,9 +434,7 @@ def create_dashboard_app(
         if cur_bench is None:
             cur_bench = latest
 
-        bars_1d_dir = resolved_data / "parquet" / "bars_1d"
-        bar_store = ParquetBarStore(resolved_data / "parquet") if bars_1d_dir.exists() else None
-        bar_cache: dict[str, Any] = {}
+        bar_store, bar_cache = _cached_bar_store_cache()
 
         cur_spy = resolve_snapshot_benchmark_mark(
             cur_bench, "spy_close", "SPY", bar_store, bar_cache=bar_cache
@@ -390,6 +509,10 @@ def create_dashboard_app(
             "spmo_daily_return_pct": spmo_daily_pct,
             "qmom_daily_return_pct": qmom_daily_pct,
             "control_dials": dials.model_dump(mode="json"),
+            "risk_limits": {
+                "daily_loss_halt_pct": round(app_cfg.risk.daily_loss_halt_pct * 100.0, 2),
+                "max_drawdown_halt_pct": round(app_cfg.risk.max_drawdown_halt_pct * 100.0, 2),
+            },
             "blackout": blackout,
             "execution_health": execution_health,
         }
@@ -415,9 +538,7 @@ def create_dashboard_app(
         ]
         plot_snaps = rth_snaps[-limit:] if len(rth_snaps) >= 2 else snaps[-limit:]
 
-        bars_1d_dir = resolved_data / "parquet" / "bars_1d"
-        bar_store = ParquetBarStore(resolved_data / "parquet") if bars_1d_dir.exists() else None
-        bar_cache: dict[str, Any] = {}
+        bar_store, bar_cache = _cached_bar_store_cache()
 
         resolved_rows: list[tuple[dict[str, Any], float | None, float | None, float | None, float | None]] = []
         for s in plot_snaps:
@@ -431,9 +552,14 @@ def create_dashboard_app(
             )
             resolved_rows.append((s, spy, ew, spmo, qmom))
 
+        window_anchored = (
+            first is not None
+            and plot_snaps
+            and str(plot_snaps[0].get("timestamp", "")) == str(first.get("timestamp", ""))
+        )
         base_eq = (
             float(first["equity"])
-            if first is not None and float(first["equity"]) > 0.0
+            if (window_anchored and first is not None and float(first["equity"]) > 0.0)
             else next((float(s["equity"]) for s in plot_snaps if float(s["equity"]) > 0.0), None)
         )
         base_spy = next(
@@ -594,8 +720,9 @@ def create_dashboard_app(
                 },
             }
 
-        wal_ok, wal_detail = db.check_wal_integrity()
+        wal_ok, wal_detail = _cached_wal_integrity(db)
         raw_hbs = db.get_daemon_heartbeats()
+        app_cfg = _safe_load_config(resolved_config)
         daemons: dict[str, dict[str, Any]] = {}
         for name in DAEMON_NAMES:
             hb = raw_hbs.get(name)
@@ -629,7 +756,11 @@ def create_dashboard_app(
         recent_events = db.get_daemon_events(limit=20)
         summary_counts = db.get_summary_counts()
         settings = EnvSettings()
-        active_model = "ProsusAI/finbert" if settings.nlp_backend == "finbert" else "lexicon-v1"
+        active_model = (
+            "lexicon-v1"
+            if app_cfg.strategy.w_news_sentiment <= 0.0
+            else ("ProsusAI/finbert" if settings.nlp_backend == "finbert" else "lexicon-v1")
+        )
         unscored = db.count_unscored_news(scorer_model=active_model)
 
         execution_health = _build_dashboard_execution_health(
@@ -638,12 +769,12 @@ def create_dashboard_app(
         return {
             "wal_ok": wal_ok,
             "wal_detail": wal_detail,
-            "daemons": daemons,
-            "last_boot": boot_ev[0] if boot_ev else None,
-            "last_reconcile": recon_ev[0] if recon_ev else None,
-            "last_rebalance": rebal_ev[0] if rebal_ev else None,
-            "execution_health": execution_health,
-            "recent_events": recent_events,
+            "daemons": _scrub_blackout_payload(daemons),
+            "last_boot": _scrub_blackout_payload(boot_ev[0]) if boot_ev else None,
+            "last_reconcile": _scrub_blackout_payload(recon_ev[0]) if recon_ev else None,
+            "last_rebalance": _scrub_blackout_payload(rebal_ev[0]) if rebal_ev else None,
+            "execution_health": _scrub_blackout_payload(execution_health),
+            "recent_events": _scrub_blackout_payload(recent_events),
             "data_counts": {
                 "parquet_symbols": parquet_count,
                 "unscored_news": unscored,
@@ -682,7 +813,7 @@ def serve_dashboard(
     data_dir: Path,
     config_dir: Path,
     *,
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8080,
 ) -> None:
     """Serve the strictly read-only dashboard on localhost or private LAN."""

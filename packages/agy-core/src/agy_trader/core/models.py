@@ -212,6 +212,10 @@ class ControlDials(_StrictModel):
     exposure_multiplier: float = Field(default=1.0, ge=0.0, le=1.0)
     allow_shorting: bool = True
     blacklisted_symbols: dict[str, UtcDatetime] = Field(default_factory=dict)
+    daily_loss_halt_session: str | None = None
+    drawdown_halt_until_session: str | None = None
+    hwm_override_equity: float | None = Field(default=None, gt=0.0)
+    hwm_override_at: UtcDatetime | None = None
     updated_by: str = "system"
     reason: str = ""
     updated_at: UtcDatetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -221,6 +225,13 @@ class ControlDials(_StrictModel):
     def _validate_finite_multiplier(cls, v: float) -> float:
         if not math.isfinite(v):
             raise ValueError("exposure_multiplier must be finite")
+        return v
+
+    @field_validator("hwm_override_equity")
+    @classmethod
+    def _validate_finite_hwm_override(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("hwm_override_equity must be finite")
         return v
 
     @field_validator("blacklisted_symbols", mode="before")

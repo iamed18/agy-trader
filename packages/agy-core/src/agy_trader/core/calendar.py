@@ -36,12 +36,20 @@ class _NYSEHolidayCalendar(AbstractHolidayCalendar):
 
 _NYSE_CAL = _NYSEHolidayCalendar()
 
+_ADHOC_NYSE_CLOSURES: frozenset[date] = frozenset({
+    date(2012, 10, 29),
+    date(2012, 10, 30),
+    date(2018, 12, 5),
+    date(2025, 1, 9),
+})
+
 
 @lru_cache(maxsize=64)
 def nyse_holidays_for_year(year: int) -> frozenset[date]:
     """Return cached NYSE market holiday dates for the given calendar year."""
     hols = _NYSE_CAL.holidays(start=f"{year}-01-01", end=f"{year}-12-31")
-    return frozenset(ts.date() for ts in hols)
+    adhoc = {d for d in _ADHOC_NYSE_CLOSURES if d.year == year}
+    return frozenset(ts.date() for ts in hols) | adhoc
 
 
 def is_nyse_trading_day(d: date) -> bool:
@@ -144,3 +152,17 @@ def nyse_trading_days_apart(d1: date, d2: date) -> int:
     if is_nyse_trading_day(lo) and is_nyse_trading_day(hi):
         return between + 1
     return between
+
+
+def advance_nyse_trading_days(start_date: date, sessions: int) -> date:
+    """Shift start_date forward (or backward if negative) by the given NYSE sessions."""
+    if sessions == 0:
+        return start_date
+    step = 1 if sessions > 0 else -1
+    remaining = abs(sessions)
+    cur = start_date
+    while remaining > 0:
+        cur += timedelta(days=step)
+        if is_nyse_trading_day(cur):
+            remaining -= 1
+    return cur

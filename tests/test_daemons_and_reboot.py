@@ -1979,6 +1979,10 @@ def test_23_5_overnight_hwm_kill_switch_gating_market_cutoff_and_recon_failure(
         cfg_dir,
         db=db,
         bar_store=bar_store,
+        macro_provider=_StubMacroProvider(),
+        earnings_provider=_StubEarningsProvider(),
+        sec_provider=_StubSecProvider(),
+        etf_holdings_provider=_StubEtfHoldingsProvider(),
         network_check_fn=lambda: True,
     )
     sun_night = datetime(2026, 12, 6, 22, 30, tzinfo=NY_TZ).astimezone(UTC)

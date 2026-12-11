@@ -36,6 +36,7 @@ ALLOWED_PLIST_KEYS = frozenset(
         "RunAtLoad",
         "KeepAlive",
         "ThrottleInterval",
+        "ExitTimeOut",
         "StandardOutPath",
         "StandardErrorPath",
     }
@@ -47,6 +48,8 @@ MAX_PLIST_BYTES = 65536
 MAX_PROGRAM_ARGS = 16
 MIN_THROTTLE_INTERVAL = 1
 MAX_THROTTLE_INTERVAL = 3600
+MIN_EXIT_TIMEOUT = 1
+MAX_EXIT_TIMEOUT = 600
 BOOTOUT_TIMEOUT_SECONDS = 5.0
 BOOTOUT_POLL_INTERVAL_SECONDS = 0.25
 
@@ -307,6 +310,19 @@ def validate_and_canonicalize_plist(
             raise PlistValidationError(
                 f"ThrottleInterval must be an integer in [{MIN_THROTTLE_INTERVAL}, "
                 f"{MAX_THROTTLE_INTERVAL}], got {throttle!r}"
+            )
+
+    if "ExitTimeOut" in data:
+        exit_timeout = data["ExitTimeOut"]
+        if (
+            not isinstance(exit_timeout, int)
+            or isinstance(exit_timeout, bool)
+            or exit_timeout < MIN_EXIT_TIMEOUT
+            or exit_timeout > MAX_EXIT_TIMEOUT
+        ):
+            raise PlistValidationError(
+                f"ExitTimeOut must be an integer in [{MIN_EXIT_TIMEOUT}, "
+                f"{MAX_EXIT_TIMEOUT}], got {exit_timeout!r}"
             )
 
     try:

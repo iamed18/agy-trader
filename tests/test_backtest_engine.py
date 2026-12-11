@@ -1585,7 +1585,7 @@ def test_short_squeeze_bankruptcy_zeroes_cash_in_both_timings(
             short_borrow_apr=0.0,
             cash_yield_apr=0.0,
             use_fred_tbill_yield=False,
-            execution_timing=timing,  # type: ignore[arg-type]
+            execution_timing=timing,
             benchmark_symbol="AAPL",
         ),
     )

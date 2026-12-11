@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from pandas.tseries.holiday import USFederalHolidayCalendar
 
-from agy_trader.core.calendar import nyse_trading_days_apart
+from agy_trader.core.calendar import nyse_rth_close_et, nyse_trading_days_apart
 from agy_trader.core.config import StrategyConfig
 from agy_trader.core.models import (
     MacroPoint,
@@ -572,6 +572,7 @@ class FeatureEngine:
         universe_symbols: set[str] | frozenset[str] | None = None,
         symbol_sectors: Mapping[str, str] | None = None,
         sector_etf_map: Mapping[str, str] | None = None,
+        include_peer_corrs: bool = True,
     ) -> list[SignalRow]:
         """Compute cross-sectional SignalRows strictly using data <= as_of (UTC)."""
         as_of_utc = ensure_utc(as_of)
@@ -593,6 +594,7 @@ class FeatureEngine:
                 universe_symbols=norm_universe,
                 symbol_sectors=symbol_sectors,
                 sector_etf_map=sector_etf_map,
+                include_peer_corrs=include_peer_corrs,
             )
 
         news_map = news_by_symbol or {}
@@ -628,6 +630,11 @@ class FeatureEngine:
             regime_mode=self.config.regime_mode,
         )
 
+        zero_sent = (
+            self.sentiment_agg.aggregate_for_symbol((), as_of=as_of_utc)
+            if self.config.w_news_sentiment == 0.0
+            else None
+        )
         raw_rows: list[_RawSymbolFeatures] = []
         for symbol in sorted(bars_by_symbol.keys()):
             if norm_universe is not None and symbol.strip().upper() not in norm_universe:
@@ -687,8 +694,11 @@ class FeatureEngine:
             # Mild anti-chase / pullback preference: positive when oversold, negative when overbought
             pullback_raw = -0.5 * max(-3.0, min(3.0, z_20)) - 0.5 * ((rsi_14 - 50.0) / 25.0)
 
-            sym_news = _filter_news_by_sources(news_map.get(symbol, ()), allowed_sources)
-            agg_sent = self.sentiment_agg.aggregate_for_symbol(sym_news, as_of=as_of_utc)
+            if zero_sent is not None:
+                agg_sent = zero_sent
+            else:
+                sym_news = _filter_news_by_sources(news_map.get(symbol, ()), allowed_sources)
+                agg_sent = self.sentiment_agg.aggregate_for_symbol(sym_news, as_of=as_of_utc)
             insider_score, has_insider_act, has_restatement = _compute_sec_features_for_symbol(
                 sec_map.get(symbol, ()),
                 as_of_utc=as_of_utc,
@@ -789,6 +799,7 @@ class FeatureEngine:
         universe_symbols: set[str] | frozenset[str] | None = None,
         symbol_sectors: Mapping[str, str] | None = None,
         sector_etf_map: Mapping[str, str] | None = None,
+        include_peer_corrs: bool = True,
     ) -> list[SignalRow]:
         """Compute multi-horizon OPUS-M2 + CAPM residual Sharpe + 60d peer correlations."""
         as_of_ns = np.int64(pd.Timestamp(as_of_utc).value)
@@ -866,6 +877,12 @@ class FeatureEngine:
             regime_mode=self.config.regime_mode,
         )
 
+        as_of_et = as_of_utc.astimezone(NY_TZ)
+        zero_sent = (
+            self.sentiment_agg.aggregate_for_symbol((), as_of=as_of_utc)
+            if self.config.w_news_sentiment == 0.0
+            else None
+        )
         raw_items: list[dict[str, float | int | bool | str]] = []
         lr_ts_list: list[tuple[str, np.ndarray, np.ndarray]] = []
         long_lb = self.config.m2_long_lookback
@@ -1074,8 +1091,11 @@ class FeatureEngine:
             rsi5 = _fast_rsi_last(clean_closes, 5)
             pullback_5 = (50.0 - rsi5) / 25.0
 
-            sym_news = _filter_news_by_sources(news_map.get(symbol, ()), allowed_sources)
-            agg_sent = self.sentiment_agg.aggregate_for_symbol(sym_news, as_of=as_of_utc)
+            if zero_sent is not None:
+                agg_sent = zero_sent
+            else:
+                sym_news = _filter_news_by_sources(news_map.get(symbol, ()), allowed_sources)
+                agg_sent = self.sentiment_agg.aggregate_for_symbol(sym_news, as_of=as_of_utc)
             insider_score, has_insider_act, has_restatement = _compute_sec_features_for_symbol(
                 sec_map.get(symbol, ()),
                 as_of_utc=as_of_utc,
@@ -1083,17 +1103,31 @@ class FeatureEngine:
                 restatement_blackout_days=restatement_blackout_days,
             )
 
-            c_win_60 = closes[-min(60, len(closes)) :]
-            v_win_60 = volumes[-min(60, len(volumes)) :]
+            closes_dv = closes
+            volumes_dv = volumes
+            if len(closes) > 1:
+                last_dt_et = datetime.fromtimestamp(
+                    int(ts_vals[-1]) / 1_000_000_000, tz=UTC
+                ).astimezone(NY_TZ)
+                if (
+                    last_dt_et.date() == as_of_et.date()
+                    and last_dt_et.time() < nyse_rth_close_et(last_dt_et.date())
+                ):
+                    closes_dv = closes[:-1]
+                    volumes_dv = volumes[:-1]
+            c_win_60 = closes_dv[-min(60, len(closes_dv)) :]
+            v_win_60 = volumes_dv[-min(60, len(volumes_dv)) :]
             valid_dv = (
                 np.isfinite(c_win_60)
                 & (c_win_60 > 0.0)
                 & np.isfinite(v_win_60)
                 & (v_win_60 >= 0.0)
             )
+            pos_dv = valid_dv & (v_win_60 > 0.0)
+            dv_mask = pos_dv if bool(np.any(pos_dv)) else valid_dv
             mddv_60d = (
-                float(np.median(c_win_60[valid_dv] * v_win_60[valid_dv]))
-                if bool(np.any(valid_dv))
+                float(np.median(c_win_60[dv_mask] * v_win_60[dv_mask]))
+                if bool(np.any(dv_mask))
                 else 0.0
             )
             log_mddv = math.log(max(mddv_60d, 1.0))
@@ -1163,7 +1197,7 @@ class FeatureEngine:
             return []
 
         peer_corrs: dict[str, dict[str, float]] = {str(r["symbol"]): {} for r in raw_items}
-        if len(lr_ts_list) >= 2:
+        if include_peer_corrs and len(lr_ts_list) >= 2:
             all_ts = np.unique(np.concatenate([t[-70:] for _, t, _ in lr_ts_list]))
             tail_ts = all_ts[-min(60, len(all_ts)) :]
             if len(tail_ts) >= 20:
@@ -1181,16 +1215,15 @@ class FeatureEngine:
                     eq = tail_ts[pos_ok] == ts_sub[ok]
                     mat[pos_ok[eq], j] = lr_ok[eq]
                 with np.errstate(divide="ignore", invalid="ignore"):
-                    corr_m = np.atleast_2d(np.asarray(np.corrcoef(mat, rowvar=False), dtype=np.float64))
+                    corr_m = np.atleast_2d(
+                        np.asarray(np.corrcoef(mat, rowvar=False), dtype=np.float64)
+                    )
+                corr_clean = np.where(np.isfinite(corr_m), corr_m, 0.0).tolist()
                 for i in range(m_syms):
-                    si = syms_order[i]
-                    row_corr: dict[str, float] = {}
-                    for j in range(m_syms):
-                        if i == j:
-                            continue
-                        v = float(corr_m[i, j])
-                        row_corr[syms_order[j]] = v if math.isfinite(v) else 0.0
-                    peer_corrs[si] = row_corr
+                    row_vals = corr_clean[i]
+                    peer_corrs[syms_order[i]] = {
+                        syms_order[j]: row_vals[j] for j in range(m_syms) if j != i
+                    }
 
         zs = {
             k: _zscore_cross_section([float(r[k]) for r in raw_items])

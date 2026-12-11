@@ -164,6 +164,52 @@ def find_dashboard_violations(source: str, filename: str = "<string>") -> list[s
     return violations
 
 
+def find_readonly_statedb_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Ensure reporting modules only construct read-only StateDB instances and never write SQLite."""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        attr_name = func.attr if isinstance(func, ast.Attribute) else None
+        func_name = func.id if isinstance(func, ast.Name) else None
+        if func_name == "StateDB" or attr_name == "StateDB":
+            ro_kw = next((kw for kw in node.keywords if kw.arg == "read_only"), None)
+            if (
+                ro_kw is None
+                or not isinstance(ro_kw.value, ast.Constant)
+                or ro_kw.value.value is not True
+            ):
+                violations.append(
+                    f"{filename}:{node.lineno}: StateDB must be constructed with read_only=True"
+                )
+        if attr_name is not None and attr_name.startswith(STATEDB_WRITE_METHOD_PREFIXES):
+            violations.append(
+                f"{filename}:{node.lineno}: forbidden SQLite write call .{attr_name}()"
+            )
+    return violations
+
+
+def find_raw_dotenv_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Flag hardcoded Path('.env') constructions outside approved config/blackout modules."""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_path_call = (isinstance(func, ast.Name) and func.id == "Path") or (
+            isinstance(func, ast.Attribute) and func.attr == "Path"
+        )
+        if not is_path_call or not node.args:
+            continue
+        first_arg = _extract_str_constant(node.args[0])
+        if first_arg == ".env":
+            violations.append(f"{filename}:{node.lineno}: hardcoded Path('.env') call")
+    return violations
+
+
 def test_workspace_packages_importable_from_expected_roots() -> None:
     agy_trader = importlib.import_module("agy_trader")
     agy_ops = importlib.import_module("agy_ops")
@@ -200,6 +246,36 @@ def test_dashboard_is_strictly_read_only_and_broker_free() -> None:
         )
 
     assert violations == [], "Dashboard boundary violations:\n" + "\n".join(violations)
+
+
+def test_reporting_only_opens_readonly_statedb() -> None:
+    reporting_files = _iter_python_files(AGY_OPS_ROOT / "src" / "agy_ops" / "reporting")
+    assert len(reporting_files) > 0
+    violations: list[str] = []
+    for py_file in reporting_files:
+        source = py_file.read_text(encoding="utf-8")
+        violations.extend(
+            find_readonly_statedb_violations(source, str(py_file.relative_to(REPO_ROOT)))
+        )
+
+    assert violations == [], "Reporting read-only DB violations:\n" + "\n".join(violations)
+
+
+def test_raw_dotenv_reads_restricted_to_config_and_blackout() -> None:
+    allowed = {
+        "packages/agy-core/src/agy_trader/core/config.py",
+        "packages/agy-core/src/agy_trader/core/blackout.py",
+    }
+    violations: list[str] = []
+    for pkg_root in (AGY_CORE_ROOT / "src", AGY_OPS_ROOT / "src"):
+        for py_file in _iter_python_files(pkg_root):
+            rel = str(py_file.relative_to(REPO_ROOT)).replace("\\", "/")
+            if rel in allowed:
+                continue
+            source = py_file.read_text(encoding="utf-8")
+            violations.extend(find_raw_dotenv_violations(source, rel))
+
+    assert violations == [], "Unexpected raw Path('.env') usage:\n" + "\n".join(violations)
 
 
 @pytest.mark.parametrize(

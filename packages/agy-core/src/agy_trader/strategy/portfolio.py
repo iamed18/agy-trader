@@ -734,11 +734,25 @@ class PortfolioConstructor:
                 frozen_symbols=frozen_set,
             )
 
+        use_multi_sleeve = (
+            self.strategy.waterfill_weights
+            or self.strategy.exempt_safe_havens_from_macro_scale
+            or self.strategy.safe_haven_rotation_fraction > 0.0
+        )
         macro_scale = min((s.macro_regime_scale for s in signal_map.values()), default=1.0)
         risk_scale = max(0.0, min(1.0, macro_scale * dials.exposure_multiplier))
-        effective_gross_cap = self.risk.max_gross_exposure * risk_scale
-        effective_max_net = min(self.risk.max_net_exposure, self.risk.max_net_exposure * risk_scale)
-        effective_min_net = max(self.risk.min_net_exposure, self.risk.min_net_exposure * risk_scale)
+        budget_scale = (
+            min(1.0, max(0.0, dials.exposure_multiplier))
+            if use_multi_sleeve
+            else risk_scale
+        )
+        effective_gross_cap = self.risk.max_gross_exposure * budget_scale
+        effective_max_net = min(
+            self.risk.max_net_exposure, self.risk.max_net_exposure * budget_scale
+        )
+        effective_min_net = max(
+            self.risk.min_net_exposure, self.risk.min_net_exposure * budget_scale
+        )
         cur_gross = sum(abs(w) for w in current_weights.values())
         cur_net = sum(current_weights.values())
         portfolio_over_budget = (

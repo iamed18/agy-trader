@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import socket
 import threading
 import time
@@ -29,6 +30,7 @@ from agy_trader.core.blackout import (
     EnvBlackoutTracker,
 )
 from agy_trader.core.calendar import (
+    advance_nyse_trading_days,
     is_nyse_regular_open_at,
     is_nyse_trading_day,
     next_nyse_regular_open_utc,
@@ -53,7 +55,12 @@ from agy_trader.core.models import (
     UniverseSymbol,
     ensure_utc,
 )
-from agy_trader.data.macro_and_calendar import FRED_SERIES_IDS, fetch_yfinance_latest_mark
+from agy_trader.data.alpaca_market import AlpacaMarketDataProvider
+from agy_trader.data.macro_and_calendar import (
+    FRED_SERIES_IDS,
+    fetch_yfinance_latest_mark,  # noqa: F401 - retained for test monkeypatch compatibility
+)
+from agy_trader.data.providers import MarketDataProvider
 from agy_trader.execution.alpaca_broker import (
     _MIN_STOP_QTY,
     SOFTWARE_STOP_ORDER_ID,
@@ -219,10 +226,12 @@ class TraderDaemon(DaemonRunner):
         bar_store: ParquetBarStore | None = None,
         broker: AlpacaBroker | None = None,
         snapshot_client: Any = None,
+        market_provider: MarketDataProvider | None = None,
         network_check_fn: Callable[[], bool] | None = None,
         env_file: Path | None = None,
         require_env_file: bool = False,
         discord_notifier: DiscordWebhookNotifier | None = None,
+        enable_scheduled_digests: bool = False,
         poll_interval_open_seconds: float = 30.0,
         poll_interval_closed_seconds: float = 1800.0,
         snapshot_interval_open_seconds: float = 1800.0,
@@ -247,6 +256,7 @@ class TraderDaemon(DaemonRunner):
         self._injected_broker = broker
         self.broker: AlpacaBroker | None = broker
         self._snapshot_client = snapshot_client
+        self._market_provider = market_provider
         self._network_check_fn = network_check_fn
         self._explicit_env_file: Path | None = Path(env_file) if env_file is not None else None
         self._require_env_file: bool = bool(require_env_file) or (env_file is not None)
@@ -256,6 +266,7 @@ class TraderDaemon(DaemonRunner):
             fallback_raw=settings.blackout_period,
         )
         self._discord_notifier = discord_notifier
+        self._enable_scheduled_digests = bool(enable_scheduled_digests)
         self._last_blackout_db_sig: tuple[Any, ...] | None = None
         self._last_blackout_discord_sig: tuple[Any, ...] | None = None
         self._last_blackout_discord_attempt_sig: tuple[Any, ...] | None = None
@@ -279,6 +290,78 @@ class TraderDaemon(DaemonRunner):
         self._last_noncompleted_rebalance_at: datetime | None = None
         self._last_noncompleted_rebalance_reason: str | None = None
         self._sw_stop_backoff: dict[str, tuple[datetime, float]] = {}
+        self._cached_app_cfg: AppConfig | None = None
+        self._cached_strategy_stat: tuple[int, int] | None = None
+        self._cached_cfg_loader: Any = None
+        self._cached_universe: list[UniverseSymbol] | None = None
+        self._cached_universe_stat: tuple[int, int] | None = None
+        self._cached_universe_loader: Any = None
+        self._known_metadata_synced: bool = False
+        self._applied_hwm_override_at: datetime | None = None
+        self._last_scheduled_digest_date: str | None = None
+
+    def _get_config_and_universe(self) -> tuple[AppConfig, list[UniverseSymbol]]:
+        strat_path = self.config_dir / "strategy.yaml"
+        uni_path = self.config_dir / "universe.yaml"
+        s_stat = strat_path.stat() if strat_path.exists() else None
+        u_stat = uni_path.stat() if uni_path.exists() else None
+        s_sig = (s_stat.st_mtime_ns, s_stat.st_size) if s_stat is not None else None
+        u_sig = (u_stat.st_mtime_ns, u_stat.st_size) if u_stat is not None else None
+        if (
+            self._cached_app_cfg is None
+            or s_sig is None
+            or s_sig != self._cached_strategy_stat
+            or self._cached_cfg_loader is not load_app_config
+        ):
+            self._cached_app_cfg = load_app_config(self.config_dir)
+            self._cached_strategy_stat = s_sig
+            self._cached_cfg_loader = load_app_config
+        if (
+            self._cached_universe is None
+            or u_sig is None
+            or u_sig != self._cached_universe_stat
+            or self._cached_universe_loader is not load_universe
+        ):
+            self._cached_universe = load_universe(self.config_dir)
+            self._cached_universe_stat = u_sig
+            self._cached_universe_loader = load_universe
+            self._known_metadata_synced = False
+        if not self._known_metadata_synced and self._cached_universe:
+            self.db.upsert_known_asset_metadata(self._cached_universe)
+            self._known_metadata_synced = True
+        assert self._cached_app_cfg is not None and self._cached_universe is not None
+        return self._cached_app_cfg, self._cached_universe
+
+    def _refresh_split_adjusted_bars(
+        self, split_symbols: Sequence[str], now_utc: datetime
+    ) -> None:
+        syms = [s.strip().upper() for s in split_symbols if s and s.strip()]
+        if not syms:
+            return
+        provider = self._market_provider
+        if provider is None and self._injected_broker is None and self.settings.alpaca_api_key.strip():
+            provider = AlpacaMarketDataProvider(
+                api_key=self.settings.alpaca_api_key,
+                secret_key=self.settings.alpaca_secret_key,
+                feed=self.settings.alpaca_data_feed,
+            )
+            self._market_provider = provider
+        if provider is None:
+            logger.warning("trader_split_refresh_skipped_no_provider", symbols=syms)
+            return
+        start_utc = now_utc - timedelta(days=1850)
+        try:
+            bars_map = provider.fetch_bars(syms, start=start_utc, end=now_utc, timeframe="1d")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("trader_split_refresh_failed", symbols=syms, error=str(exc))
+            return
+        for sym in syms:
+            df = bars_map.get(sym)
+            if df is not None and not df.empty:
+                try:
+                    self.bar_store.save_bars(sym, df, timeframe="1d", allow_overwrite=True)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("trader_split_save_failed", symbol=sym, error=str(exc))
 
     def _get_broker(self) -> AlpacaBroker:
         if self.broker is None:
@@ -346,12 +429,24 @@ class TraderDaemon(DaemonRunner):
     ) -> bool:
         err_list = [str(e) for e in errors if str(e).strip()]
         norm_kind = kind.strip().lower()
+        sig_errs = (
+            tuple(
+                re.sub(
+                    r"\b(?:stopsync|boot|swstop|rebal)-\d{8}T\d{6}Z(?:-[a-z0-9]+)?\b",
+                    "<run>",
+                    e,
+                )
+                for e in err_list[:6]
+            )
+            if norm_kind == "stop_sync_errors"
+            else tuple(err_list[:6])
+        )
         sig = (
             norm_kind,
             session_date,
             checkpoint or "",
             status,
-            tuple(err_list[:6]),
+            sig_errs,
             details,
         )
         if sig != self._last_exec_alert_db_sig.get(norm_kind):
@@ -503,8 +598,8 @@ class TraderDaemon(DaemonRunner):
             return True
         host = "paper-api.alpaca.markets" if self.settings.alpaca_paper else "api.alpaca.markets"
         try:
-            socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-            return True
+            with socket.create_connection((host, 443), timeout=5.0):
+                return True
         except OSError:
             return False
 
@@ -555,20 +650,33 @@ class TraderDaemon(DaemonRunner):
             )
         return (first_err is not None, first_err)
 
+    def _sync_hwm_with_dials(self, dials: ControlDials) -> None:
+        if dials.hwm_override_at is None:
+            return
+        ov_at = ensure_utc(dials.hwm_override_at)
+        if self._applied_hwm_override_at is None or ov_at > self._applied_hwm_override_at:
+            ov_eq = float(dials.hwm_override_equity) if dials.hwm_override_equity is not None else 0.0
+            self._high_water_mark = ov_eq if (math.isfinite(ov_eq) and ov_eq > 0.0) else 0.0
+            self._applied_hwm_override_at = ov_at
+
     def _seed_state_from_db(self) -> None:
+        dials = ControlPlane(self.db).get_dials()
+        self._sync_hwm_with_dials(dials)
         latest_snap = self.db.get_latest_portfolio_snapshot()
         if latest_snap is not None:
             snap_ts = ensure_utc(datetime.fromisoformat(latest_snap["timestamp"]))
-            persisted_hwm = float(latest_snap["high_water_mark"])
-            snap_eq = float(latest_snap["equity"])
-            if persisted_hwm > 0.0 and math.isfinite(persisted_hwm):
-                self._high_water_mark = max(self._high_water_mark, persisted_hwm)
-            if (
-                (is_nyse_regular_open_at(snap_ts) or self._high_water_mark <= 0.0)
-                and math.isfinite(snap_eq)
-                and snap_eq > 0.0
-            ):
-                self._high_water_mark = max(self._high_water_mark, snap_eq)
+            override_at = ensure_utc(dials.hwm_override_at) if dials.hwm_override_at is not None else None
+            if override_at is None or snap_ts >= override_at:
+                persisted_hwm = float(latest_snap["high_water_mark"])
+                snap_eq = float(latest_snap["equity"])
+                if persisted_hwm > 0.0 and math.isfinite(persisted_hwm):
+                    self._high_water_mark = max(self._high_water_mark, persisted_hwm)
+                if (
+                    (is_nyse_regular_open_at(snap_ts) or self._high_water_mark <= 0.0)
+                    and math.isfinite(snap_eq)
+                    and snap_eq > 0.0
+                ):
+                    self._high_water_mark = max(self._high_water_mark, snap_eq)
             self._last_snapshot_at = snap_ts
 
     def get_sleep_seconds(self, now_utc: datetime | None = None) -> float:
@@ -577,12 +685,23 @@ class TraderDaemon(DaemonRunner):
         if check_market_open(ref, trading_client):
             return self.poll_interval_open_seconds
         secs_to_open = max(1.0, (next_nyse_regular_open_utc(ref) - ref).total_seconds())
-        return min(self.poll_interval_closed_seconds, secs_to_open)
+        base_sleep = min(self.poll_interval_closed_seconds, secs_to_open)
+        ref_et = ref.astimezone(NY_TZ)
+        if (
+            is_nyse_trading_day(ref_et.date())
+            and dt_time(9, 28, 30) <= ref_et.time() < nyse_rth_close_et(ref_et.date())
+        ) or secs_to_open <= 90.0:
+            return min(base_sleep, 5.0)
+        return base_sleep
 
     def startup(self, now_utc: datetime | None = None) -> None:
         validate_trading_mode(self.settings)
         now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
         self.verify_wal_integrity(now_utc=now)
+        try:
+            self._get_config_and_universe()
+        except FileNotFoundError:
+            pass
         net_ok = wait_for_network(
             self._check_network,
             max_wait_seconds=self.max_network_wait_seconds,
@@ -594,35 +713,48 @@ class TraderDaemon(DaemonRunner):
         now_et = now.astimezone(NY_TZ)
         session_date = now_et.date().isoformat()
 
-        recon = broker.reconcile_with_broker(daemon_name=self.daemon_name, record_if_clean=True)
-        stop_sync = recon.stop_sync_result
-        if stop_sync is None:
-            stop_sync = broker.sync_protective_stops(
-                {},
-                session_date=session_date,
-                run_id=f"boot-{now.strftime('%Y%m%dT%H%M%SZ')}",
-            )
+        recon: ReconciliationResult | None = None
+        stop_sync: StopSyncResult | None = None
+        acct: dict[str, float] = {"equity": 0.0}
+        boot_exec_degraded = not net_ok
+        boot_exec_error: str | None = None if net_ok else "Startup network check timed out"
 
-        acct = broker.get_account_state()
-        boot_market_open = check_market_open(now, broker.trading_client)
-        self._maybe_ratchet_hwm(acct["equity"], market_open=boot_market_open)
-        boot_exec_degraded, boot_exec_error = self._record_recon_alerts(
-            recon,
-            stop_sync=stop_sync,
-            session_date=session_date,
-            now_utc=now,
-        )
+        if net_ok:
+            try:
+                recon = broker.reconcile_with_broker(
+                    daemon_name=self.daemon_name, record_if_clean=True
+                )
+                stop_sync = recon.stop_sync_result
+                if stop_sync is None:
+                    stop_sync = broker.sync_protective_stops(
+                        {},
+                        session_date=session_date,
+                        run_id=f"boot-{now.strftime('%Y%m%dT%H%M%SZ')}",
+                    )
+                acct = broker.get_account_state()
+                boot_market_open = check_market_open(now, broker.trading_client)
+                self._maybe_ratchet_hwm(acct["equity"], market_open=boot_market_open)
+                boot_exec_degraded, boot_exec_error = self._record_recon_alerts(
+                    recon,
+                    stop_sync=stop_sync,
+                    session_date=session_date,
+                    now_utc=now,
+                )
+            except Exception as exc:  # noqa: BLE001
+                boot_exec_degraded = True
+                boot_exec_error = f"startup_broker_error: {exc}"
+                logger.warning("trader_startup_degraded", error=str(exc))
 
         boot_details = {
             "network_ok": net_ok,
             "paper_mode": self.settings.alpaca_paper,
-            "broker_positions_count": recon.broker_positions_count,
-            "position_diffs_count": len(recon.position_diffs),
-            "missing_stop_symbols": recon.missing_stop_symbols,
-            "submitted_stops": sorted(stop_sync.submitted_stops.keys()),
-            "software_stops": sorted(stop_sync.software_stops.keys()),
-            "failed_orders": list(recon.failed_orders),
-            "stop_sync_errors": list(stop_sync.errors),
+            "broker_positions_count": recon.broker_positions_count if recon is not None else 0,
+            "position_diffs_count": len(recon.position_diffs) if recon is not None else 0,
+            "missing_stop_symbols": list(recon.missing_stop_symbols) if recon is not None else [],
+            "submitted_stops": sorted(stop_sync.submitted_stops.keys()) if stop_sync is not None else [],
+            "software_stops": sorted(stop_sync.software_stops.keys()) if stop_sync is not None else [],
+            "failed_orders": list(recon.failed_orders) if recon is not None else [],
+            "stop_sync_errors": list(stop_sync.errors) if stop_sync is not None else [],
             "execution_health": "degraded" if boot_exec_degraded else "ok",
             "last_execution_error": boot_exec_error,
             "equity": round(acct["equity"], 2),
@@ -671,19 +803,22 @@ class TraderDaemon(DaemonRunner):
             if sym in marks:
                 continue
             if broker.quote_client is not None:
-                bid, ask = broker.get_latest_quote(sym)
+                if hasattr(broker, "get_latest_quote_with_ts"):
+                    bid, ask, q_ts = broker.get_latest_quote_with_ts(sym)
+                else:
+                    bid, ask = broker.get_latest_quote(sym)
+                    q_ts = None
                 if bid is not None and ask is not None:
                     marks[sym] = (bid + ask) / 2.0
-                    mark_ts[sym] = now_utc
+                    mark_ts[sym] = q_ts if q_ts is not None else now_utc
                     continue
                 if ask is not None or bid is not None:
                     marks[sym] = float(ask or bid or 0.0)
-                    mark_ts[sym] = now_utc
+                    mark_ts[sym] = q_ts if q_ts is not None else now_utc
                     continue
             pos = broker_positions.get(sym)
             if pos is not None and pos["market_price"] > 0.0:
                 marks[sym] = float(pos["market_price"])
-                mark_ts[sym] = now_utc
 
         return marks, mark_ts, snapshots
 
@@ -722,14 +857,12 @@ class TraderDaemon(DaemonRunner):
             return age_s <= max_staleness_seconds and future_s <= 60.0
 
         def _validate_quote_mid(
-            bid: float | None, ask: float | None, pos_mkt: float | None
+            bid: float | None, ask: float | None
         ) -> float | None:
             if bid is None or ask is None or bid <= 0.0 or ask <= 0.0 or ask < bid:
                 return None
             mid = (bid + ask) / 2.0
             if mid <= 0.0 or ((ask - bid) / mid) > 0.02:
-                return None
-            if pos_mkt is not None and mid < pos_mkt * 0.95:
                 return None
             return mid
 
@@ -761,17 +894,22 @@ class TraderDaemon(DaemonRunner):
                     q_ask = _opt_pos_float(_get_field(quote, "ask_price", "ap"))
                     q_ts = _parse_ts_any(_get_field(quote, "timestamp", "t"))
                     if _is_fresh(q_ts):
-                        q_mid = _validate_quote_mid(q_bid, q_ask, pos_mkt)
+                        q_mid = _validate_quote_mid(q_bid, q_ask)
                         if q_mid is not None:
                             marks[sym] = q_mid
                             continue
 
             if broker.quote_client is not None:
-                bid, ask = broker.get_latest_quote(sym)
-                q_mid = _validate_quote_mid(bid, ask, pos_mkt)
-                if q_mid is not None:
-                    marks[sym] = q_mid
-                    continue
+                if hasattr(broker, "get_latest_quote_with_ts"):
+                    bid, ask, q_ts = broker.get_latest_quote_with_ts(sym)
+                else:
+                    bid, ask = broker.get_latest_quote(sym)
+                    q_ts = None
+                if q_ts is None or _is_fresh(q_ts):
+                    q_mid = _validate_quote_mid(bid, ask)
+                    if q_mid is not None:
+                        marks[sym] = q_mid
+                        continue
 
             if pos_mkt is not None:
                 marks[sym] = pos_mkt
@@ -785,14 +923,7 @@ class TraderDaemon(DaemonRunner):
         *,
         prefer_consolidated_iex_fallback: bool = False,
     ) -> float | None:
-        if (
-            prefer_consolidated_iex_fallback
-            and self._injected_broker is None
-            and self.settings.alpaca_data_feed == "iex"
-        ):
-            yf_px = fetch_yfinance_latest_mark(symbol)
-            if yf_px is not None:
-                return yf_px
+        del prefer_consolidated_iex_fallback
         live_px = live_marks.get(symbol)
         if live_px is not None:
             val = float(live_px)
@@ -889,8 +1020,12 @@ class TraderDaemon(DaemonRunner):
 
             if live_px is not None and math.isfinite(live_px) and live_px > 0.0:
                 all_prices[sym] = float(live_px)
-                ts = mark_ts.get(sym, now_utc)
-                age_min = max(0.0, (now_utc - ts).total_seconds() / 60.0)
+                ts = mark_ts.get(sym)
+                if ts is not None:
+                    age_min = max(0.0, (now_utc - ts).total_seconds() / 60.0)
+                elif not df.empty:
+                    last_ts = ensure_utc(df["timestamp"].iloc[-1].to_pydatetime())
+                    age_min = max(0.0, (now_utc - last_ts).total_seconds() / 60.0)
             elif not df.empty:
                 last_close = float(df["close"].iloc[-1])
                 if math.isfinite(last_close) and last_close > 0.0:
@@ -975,7 +1110,7 @@ class TraderDaemon(DaemonRunner):
 
         fresh_universe_count = sum(1 for s in universe_symbols if s in bars_by_symbol)
         benchmark_fresh = benchmark_symbol in bars_by_symbol
-        min_coverage = 0.80 * len(universe_symbols)
+        min_coverage = 0.90 * len(universe_symbols)
 
         if not benchmark_fresh or fresh_universe_count < min_coverage or not fresh_ages:
             latest_age: float | None = float(max_staleness_minutes) + 1.0
@@ -1062,12 +1197,16 @@ class TraderDaemon(DaemonRunner):
                 return None
 
         cur_t = now_et.time()
+        close_cutoff = (
+            datetime.combine(now_et.date(), nyse_rth_close_et(now_et.date()), tzinfo=NY_TZ)
+            - timedelta(minutes=2)
+        )
         for ckpt in app_cfg.strategy.rebalance_checkpoints_et:
             hh, mm = (int(part) for part in ckpt.split(":"))
             ckpt_start = datetime.combine(now_et.date(), dt_time(hh, mm), tzinfo=NY_TZ)
             ckpt_end = min(
                 ckpt_start + timedelta(minutes=18),
-                datetime.combine(now_et.date(), dt_time(15, 58), tzinfo=NY_TZ),
+                close_cutoff,
             )
             if ckpt_start.time() <= cur_t < ckpt_end.time():
                 return ckpt
@@ -1079,6 +1218,7 @@ class TraderDaemon(DaemonRunner):
         now_utc: datetime,
         session_date: str,
         checkpoint: str,
+        next_close_utc: datetime | None = None,
         app_cfg: AppConfig,
         universe: list[UniverseSymbol],
         broker: AlpacaBroker,
@@ -1180,6 +1320,11 @@ class TraderDaemon(DaemonRunner):
             }
 
         feature_engine = FeatureEngine(app_cfg.strategy)
+        include_peer_corrs = (
+            app_cfg.strategy.max_pair_corr_60d is not None
+            or app_cfg.strategy.corr_penalty_eta > 0.0
+            or app_cfg.strategy.portfolio_vol_target_ann is not None
+        )
         signals = feature_engine.build_signals(
             as_of=now_utc,
             bars_by_symbol=bars_with_proxy,
@@ -1190,6 +1335,7 @@ class TraderDaemon(DaemonRunner):
             sec_filings_by_symbol=sec_filings_by_symbol,
             restatement_blackout_days=app_cfg.risk.restatement_blackout_days,
             universe_symbols=signal_universe_syms,
+            include_peer_corrs=include_peer_corrs,
         )
 
         current_positions = {sym: float(pos["qty"]) for sym, pos in broker_positions.items()}
@@ -1197,6 +1343,105 @@ class TraderDaemon(DaemonRunner):
             now_utc,
             observed_broker_symbols=broker_positions.keys(),
         )
+        signals_by_symbol = {s.symbol: s for s in signals}
+        ckpt_compact = checkpoint.replace(":", "")
+        run_id = f"rebal-{session_date}-{ckpt_compact}-{now_utc.strftime('%H%M%S')}"
+
+        if not active_blackout.halted and not dials.pause_new_entries:
+            missing_held_signals = sorted(
+                sym
+                for sym, qty in current_positions.items()
+                if abs(qty) > 1e-9
+                and sym in signal_universe_syms
+                and sym not in active_blackout.frozen_symbols
+                and sym not in signals_by_symbol
+            )
+            data_is_stale = (
+                latest_bar_age_minutes is not None
+                and latest_bar_age_minutes > float(app_cfg.risk.max_data_staleness_minutes)
+            )
+            if missing_held_signals or (data_is_stale and (bool(current_positions) or len(signals) > 0)):
+                abort_errors: list[str] = []
+                if missing_held_signals:
+                    abort_errors.append(
+                        f"Missing fresh signals for held positions: {', '.join(missing_held_signals)}"
+                    )
+                if data_is_stale:
+                    abort_errors.append(
+                        f"Market bar data stale/incomplete (age_min={latest_bar_age_minutes})"
+                    )
+                rebalance_status = "aborted_stale_data"
+                self._last_noncompleted_rebalance_at = now_utc
+                self._last_noncompleted_rebalance_reason = rebalance_status
+                self._window_failed_sessions[(session_date, checkpoint)] = (
+                    list(abort_errors),
+                    {
+                        "status": rebalance_status,
+                        "proposed_count": 0,
+                        "approved_count": 0,
+                        "filled_count": 0,
+                        "failed_count": 0,
+                        "gated_count": 0,
+                    },
+                )
+                rebalance_details = {
+                    "session_date": session_date,
+                    "checkpoint": checkpoint,
+                    "status": rebalance_status,
+                    "paused": dials.pause_new_entries,
+                    "run_id": run_id,
+                    "signals_count": len(signals),
+                    "fresh_symbols_count": len(bars_with_proxy),
+                    "latest_bar_age_minutes": latest_bar_age_minutes,
+                    "proposed_count": 0,
+                    "approved_count": 0,
+                    "successful_exec_count": 0,
+                    "executed_count": 0,
+                    "failed_orders_count": 0,
+                    "gated_count": 0,
+                    "submitted_stops": [],
+                    "software_stops": [],
+                    "untouched_blackout_positions": [],
+                    "untouched_blackout_orders": [],
+                    "blackout": active_blackout.to_status_dict(),
+                    "errors": abort_errors,
+                }
+                self.db.upsert_rebalance_run(
+                    run_id=run_id,
+                    daemon_name=self.daemon_name,
+                    session_date=session_date,
+                    checkpoint=checkpoint,
+                    status=rebalance_status,
+                    paused=dials.pause_new_entries,
+                    errors=abort_errors,
+                    started_at=now_utc,
+                    updated_at=now_utc,
+                )
+                self.db.record_daemon_event(
+                    self.daemon_name,
+                    "rebalance",
+                    rebalance_details,
+                    timestamp=now_utc,
+                )
+                logger.error(
+                    "trader_rebalance_aborted_stale_data",
+                    session_date=session_date,
+                    checkpoint=checkpoint,
+                    run_id=run_id,
+                    errors=abort_errors,
+                )
+                self._maybe_send_execution_alert(
+                    kind="rebalance_failed",
+                    session_date=session_date,
+                    checkpoint=checkpoint,
+                    status=rebalance_status,
+                    now_utc=now_utc,
+                    errors=abort_errors,
+                    details=f"Rebalance aborted before execution ({rebalance_status})",
+                )
+                del bars_with_proxy, scored_news
+                release_memory()
+                return rebalance_details
 
         portfolio_ctor = PortfolioConstructor(app_cfg.strategy, app_cfg.risk)
         proposed = portfolio_ctor.build_proposed_orders(
@@ -1219,7 +1464,6 @@ class TraderDaemon(DaemonRunner):
             prices=prices,
             latest_bar_age_minutes=latest_bar_age_minutes,
         )
-        signals_by_symbol = {s.symbol: s for s in signals}
         risk_engine = HardRiskEngine(
             app_cfg.risk,
             allow_fractional_longs=app_cfg.strategy.allow_fractional_longs,
@@ -1235,13 +1479,19 @@ class TraderDaemon(DaemonRunner):
             blackout_halted=active_blackout.halted,
         )
 
-        ckpt_compact = checkpoint.replace(":", "")
-        run_id = f"rebal-{session_date}-{ckpt_compact}-{now_utc.strftime('%H%M%S')}"
+        now_et = now_utc.astimezone(NY_TZ)
+        if next_close_utc is not None and next_close_utc.astimezone(NY_TZ).date() == now_et.date():
+            session_close_utc = ensure_utc(next_close_utc)
+        else:
+            session_close_utc = datetime.combine(
+                now_et.date(), nyse_rth_close_et(now_et.date()), tzinfo=NY_TZ
+            ).astimezone(UTC)
         exec_report = broker.execute_verdicts(
             verdicts,
             session_date=session_date,
             checkpoint=ckpt_compact,
             run_id=run_id,
+            session_close_utc=session_close_utc,
         )
 
         existing_db_stops = {
@@ -1268,22 +1518,37 @@ class TraderDaemon(DaemonRunner):
                 continue
             if sym in desired_stops:
                 continue
-            if sym in existing_db_stops and existing_db_stops[sym] is not None:
-                desired_stops[sym] = float(existing_db_stops[sym])
-            elif sym in signals_by_symbol:
-                sig = signals_by_symbol[sym]
-                ref = prices.get(sym, pos["market_price"] or pos["avg_entry_price"])
-                if ref > 0.0:
-                    if pos["qty"] > 0.0:
-                        desired_stops[sym] = round(
-                            ref * max(0.05, 1.0 - app_cfg.risk.stop_loss_atr_mult_long * sig.atr_pct),
-                            4,
-                        )
+            prev_stop = (
+                float(existing_db_stops[sym])
+                if sym in existing_db_stops and existing_db_stops[sym] is not None
+                else None
+            )
+            sig = signals_by_symbol.get(sym)
+            ref = prices.get(sym, pos["market_price"] or pos["avg_entry_price"])
+            trail_stop_cand: float | None = None
+            if sig is not None and ref > 0.0:
+                if pos["qty"] > 0.0:
+                    trail_stop_cand = round(
+                        ref * max(0.05, 1.0 - app_cfg.risk.stop_loss_atr_mult_long * sig.atr_pct),
+                        4,
+                    )
+                elif pos["qty"] < 0.0:
+                    trail_stop_cand = round(
+                        ref * (1.0 + app_cfg.risk.stop_loss_atr_mult_short * sig.atr_pct),
+                        4,
+                    )
+            if prev_stop is not None:
+                if trail_stop_cand is not None:
+                    if pos["qty"] > 0.0 and trail_stop_cand > prev_stop * 1.005:
+                        desired_stops[sym] = trail_stop_cand
+                    elif pos["qty"] < 0.0 and trail_stop_cand < prev_stop * 0.995:
+                        desired_stops[sym] = trail_stop_cand
                     else:
-                        desired_stops[sym] = round(
-                            ref * (1.0 + app_cfg.risk.stop_loss_atr_mult_short * sig.atr_pct),
-                            4,
-                        )
+                        desired_stops[sym] = prev_stop
+                else:
+                    desired_stops[sym] = prev_stop
+            elif trail_stop_cand is not None:
+                desired_stops[sym] = trail_stop_cand
 
         stop_sync = broker.sync_protective_stops(
             desired_stops,
@@ -1297,20 +1562,6 @@ class TraderDaemon(DaemonRunner):
             for r in exec_report.records
             if r.filled_qty > 0.0 or (r.error is None and r.status == "filled")
         )
-        if active_blackout.halted:
-            rebalance_status = "halted_blackout"
-        elif dials.pause_new_entries:
-            rebalance_status = "paused"
-        elif len(signals) == 0:
-            rebalance_status = "skipped_no_signals"
-        elif len(proposed) > 0 and approved_count == 0:
-            rebalance_status = "rejected_by_risk"
-        elif approved_count > 0 and successful_exec_count == 0:
-            rebalance_status = "failed_execution"
-        else:
-            rebalance_status = "completed"
-
-        all_errors = exec_report.errors + stop_sync.errors
         gated_count = sum(1 for r in exec_report.records if r.status == "skipped_pass1_gate")
         failed_orders_count = sum(
             1
@@ -1321,6 +1572,29 @@ class TraderDaemon(DaemonRunner):
             )
             and r.status != "skipped_pass1_gate"
         )
+        all_errors = exec_report.errors + stop_sync.errors
+        if active_blackout.halted:
+            rebalance_status = "halted_blackout"
+        elif dials.pause_new_entries:
+            rebalance_status = "paused"
+        elif len(signals) == 0:
+            rebalance_status = "skipped_no_signals"
+        elif len(proposed) > 0 and approved_count == 0:
+            rebalance_status = "rejected_by_risk"
+        elif approved_count > 0 and successful_exec_count == 0:
+            rebalance_status = "failed_execution"
+        elif (
+            failed_orders_count > 0
+            or gated_count > 0
+            or bool(exec_report.errors)
+            or any(
+                r.filled_qty <= 1e-9 and r.status not in {"filled", "skipped_pass1_gate"}
+                for r in exec_report.records
+            )
+        ):
+            rebalance_status = "partial_execution"
+        else:
+            rebalance_status = "completed"
 
         if rebalance_status == "completed" and not all_errors:
             self._last_noncompleted_rebalance_at = None
@@ -1367,6 +1641,22 @@ class TraderDaemon(DaemonRunner):
             "blackout": active_blackout.to_status_dict(),
             "errors": all_errors,
         }
+        self.db.upsert_rebalance_run(
+            run_id=run_id,
+            daemon_name=self.daemon_name,
+            session_date=session_date,
+            checkpoint=checkpoint,
+            status=rebalance_status,
+            paused=dials.pause_new_entries,
+            proposed_count=len(proposed),
+            approved_count=approved_count,
+            filled_count=successful_exec_count,
+            failed_orders_count=failed_orders_count,
+            gated_count=gated_count,
+            errors=all_errors,
+            started_at=now_utc,
+            updated_at=now_utc,
+        )
         self.db.record_daemon_event(
             self.daemon_name,
             "rebalance",
@@ -1435,19 +1725,15 @@ class TraderDaemon(DaemonRunner):
         broker = self._get_broker()
         market_open, next_close_utc = get_market_clock_info(now, broker.trading_client)
 
-        app_cfg = load_app_config(self.config_dir)
-        universe = load_universe(self.config_dir)
+        app_cfg, universe = self._get_config_and_universe()
         all_symbols = list(
             dict.fromkeys([u.symbol for u in universe] + [app_cfg.backtest.benchmark_symbol])
         )
 
         # 1. Fast cycle broker reconciliation + stop verification + live BLACKOUT_PERIOD check
         recon = broker.reconcile_with_broker(daemon_name=self.daemon_name, record_if_clean=False)
-        init_recon_degraded, init_recon_error = self._record_recon_alerts(
-            recon,
-            session_date=session_date,
-            now_utc=now,
-        )
+        if recon.split_adjusted_symbols:
+            self._refresh_split_adjusted_bars(recon.split_adjusted_symbols, now)
         acct = broker.get_account_state()
         positions = broker.get_broker_positions()
         open_orders = broker._fetch_open_orders()
@@ -1465,12 +1751,6 @@ class TraderDaemon(DaemonRunner):
             if blackout.halted
             else sorted(sym for sym in positions if sym in blackout.frozen_symbols)
         )
-        self._maybe_send_blackout_alert(
-            blackout,
-            affected_positions=affected_positions,
-            affected_orders=recon.untouched_blackout_orders,
-            now_utc=now,
-        )
 
         equity = acct["equity"]
         cash = acct["cash"]
@@ -1478,33 +1758,91 @@ class TraderDaemon(DaemonRunner):
         last_equity = acct["last_equity"]
         daily_pnl_pct = (equity - last_equity) / last_equity if last_equity > 1e-9 else 0.0
 
+        # 2. Control-plane sync, transient risk-halt expiration, HWM override, and RTH kill-switches
+        cp = ControlPlane(self.db)
+        dials = cp.get_dials()
+        self._sync_hwm_with_dials(dials)
         self._maybe_ratchet_hwm(equity, market_open=market_open)
+        if dials.pause_new_entries and (
+            dials.daily_loss_halt_session is not None or dials.drawdown_halt_until_session is not None
+        ):
+            daily_expired = (
+                dials.daily_loss_halt_session is not None
+                and dials.daily_loss_halt_session < session_date
+            )
+            dd_expired = (
+                dials.drawdown_halt_until_session is not None
+                and dials.drawdown_halt_until_session <= session_date
+            )
+            if daily_expired or dd_expired:
+                new_daily = None if daily_expired else dials.daily_loss_halt_session
+                new_dd = None if dd_expired else dials.drawdown_halt_until_session
+                keep_pause: bool = bool(dials.pause_new_entries)
+                if (
+                    new_daily is None
+                    and new_dd is None
+                    and dials.updated_by in {"agy-trader", "risk_kill_switch"}
+                ):
+                    keep_pause = False
+                new_hwm_eq = dials.hwm_override_equity
+                new_hwm_at = dials.hwm_override_at
+                if dd_expired and new_dd is None and equity > 0.0:
+                    new_hwm_eq = equity
+                    new_hwm_at = now
+                dials = cp.set_transient_risk_halts(
+                    pause_new_entries=keep_pause,
+                    daily_loss_halt_session=new_daily,
+                    drawdown_halt_until_session=new_dd,
+                    hwm_override_equity=new_hwm_eq,
+                    hwm_override_at=new_hwm_at,
+                    actor="risk_kill_switch",
+                    reason=f"Transient risk halt expired on {session_date}",
+                    now=now,
+                )
+                self._sync_hwm_with_dials(dials)
+                self._maybe_ratchet_hwm(equity, market_open=market_open)
+
         drawdown_pct = (
             min(0.0, (equity - self._high_water_mark) / self._high_water_mark)
             if self._high_water_mark > 1e-9
             else 0.0
         )
 
-        # 2. Kill-switch auto-pause checks (RTH only so 23/5 overnight spikes/gaps never auto-halt)
-        cp = ControlPlane(self.db)
-        dials = cp.get_dials()
         kill_switch_triggered: str | None = None
+        kill_switch_kind: str | None = None
         if market_open:
             if daily_pnl_pct <= -app_cfg.risk.daily_loss_halt_pct:
                 kill_switch_triggered = (
                     f"Daily loss kill-switch breached ({daily_pnl_pct:.2%} <= "
                     f"-{app_cfg.risk.daily_loss_halt_pct:.2%})"
                 )
+                kill_switch_kind = "daily_loss"
             elif drawdown_pct <= -app_cfg.risk.max_drawdown_halt_pct:
                 kill_switch_triggered = (
                     f"Max drawdown kill-switch breached ({drawdown_pct:.2%} <= "
                     f"-{app_cfg.risk.max_drawdown_halt_pct:.2%})"
                 )
+                kill_switch_kind = "drawdown"
 
         if kill_switch_triggered is not None and not dials.pause_new_entries:
-            dials = cp.set_pause(
-                True,
-                actor="agy-trader",
+            new_daily_halt = (
+                session_date
+                if kill_switch_kind == "daily_loss"
+                else dials.daily_loss_halt_session
+            )
+            cd_days = app_cfg.risk.max_drawdown_cooldown_days
+            new_dd_halt = (
+                advance_nyse_trading_days(now_et.date(), cd_days).isoformat()
+                if (kill_switch_kind == "drawdown" and cd_days is not None and cd_days > 0)
+                else dials.drawdown_halt_until_session
+            )
+            dials = cp.set_transient_risk_halts(
+                pause_new_entries=True,
+                daily_loss_halt_session=new_daily_halt,
+                drawdown_halt_until_session=new_dd_halt,
+                hwm_override_equity=dials.hwm_override_equity,
+                hwm_override_at=dials.hwm_override_at,
+                actor="risk_kill_switch",
                 reason=kill_switch_triggered,
                 now=now,
             )
@@ -1515,16 +1853,8 @@ class TraderDaemon(DaemonRunner):
                 timestamp=now,
             )
             logger.error("trader_kill_switch_triggered", reason=kill_switch_triggered)
-            self._maybe_send_execution_alert(
-                kind="kill_switch",
-                session_date=session_date,
-                status="paused_kill_switch",
-                now_utc=now,
-                errors=[kill_switch_triggered],
-                details=kill_switch_triggered,
-            )
 
-        # 2b. Hybrid Software Fractional Stop Watcher (strictly when market_open == True and not blackout.halted)
+        # 2b. Hybrid Software Fractional Stop Watcher (runs BEFORE blocking Discord alerts!)
         sw_stop_result: SoftwareStopResult | None = None
         sw_recon: ReconciliationResult | None = None
         sw_recon_degraded = False
@@ -1634,6 +1964,28 @@ class TraderDaemon(DaemonRunner):
                         else 0.0
                     )
 
+        # Dispatch non-protective alerts after software stops have executed
+        init_recon_degraded, init_recon_error = self._record_recon_alerts(
+            recon,
+            session_date=session_date,
+            now_utc=now,
+        )
+        self._maybe_send_blackout_alert(
+            blackout,
+            affected_positions=affected_positions,
+            affected_orders=recon.untouched_blackout_orders,
+            now_utc=now,
+        )
+        if kill_switch_triggered is not None:
+            self._maybe_send_execution_alert(
+                kind="kill_switch",
+                session_date=session_date,
+                status="paused_kill_switch",
+                now_utc=now,
+                errors=[kill_switch_triggered],
+                details=kill_switch_triggered,
+            )
+
         # 3. Scheduled idempotent rebalance checkpoint (strictly gated on market_open == True!)
         rebalance_result: dict[str, Any] | None = None
         live_marks: dict[str, float] = {}
@@ -1721,6 +2073,7 @@ class TraderDaemon(DaemonRunner):
                 now_utc=now,
                 session_date=session_date,
                 checkpoint=active_ckpt,
+                next_close_utc=next_close_utc,
                 app_cfg=app_cfg,
                 universe=universe,
                 broker=broker,
@@ -1778,6 +2131,51 @@ class TraderDaemon(DaemonRunner):
                     gated_count=int(fail_counts.get("gated_count", 0)),
                     errors=fail_errs,
                 )
+
+        # Also recover missed-window escalation across daemon restarts from persisted rebalance events
+        for ev in self.db.get_daemon_events(
+            daemon_name=self.daemon_name, event_type="rebalance", limit=5
+        ):
+            ev_det = ev.get("details") or {}
+            ev_date = str(ev_det.get("session_date") or "")
+            ev_ckpt = str(ev_det.get("checkpoint") or "")
+            ev_status = str(ev_det.get("status") or "")
+            if (
+                not ev_date
+                or not ev_ckpt
+                or ev_status in {"completed", "paused", "skipped_no_signals"}
+                or (ev_date, ev_ckpt) in self._window_failed_sessions
+                or (ev_date, ev_ckpt) in self._window_escalated_checkpoints
+            ):
+                continue
+            if ev_date < session_date or active_ckpt != ev_ckpt:
+                if self.db.has_session_rebalance_completed(ev_date, ev_ckpt):
+                    self._window_escalated_checkpoints.add((ev_date, ev_ckpt))
+                    continue
+                already_alerted = any(
+                    (a.get("details") or {}).get("kind") == "rebalance_window_missed"
+                    and (a.get("details") or {}).get("session_date") == ev_date
+                    and ((a.get("details") or {}).get("checkpoint") or "") == ev_ckpt
+                    for a in self.db.get_daemon_events(
+                        daemon_name=self.daemon_name, event_type="execution_alert", limit=20
+                    )
+                )
+                self._window_escalated_checkpoints.add((ev_date, ev_ckpt))
+                if not already_alerted:
+                    ev_errs = [str(e) for e in (ev_det.get("errors") or ())]
+                    self._maybe_send_execution_alert(
+                        kind="rebalance_window_missed",
+                        session_date=ev_date,
+                        checkpoint=ev_ckpt,
+                        status=ev_status or "failed_execution",
+                        now_utc=now,
+                        proposed_count=int(ev_det.get("proposed_count", 0)),
+                        approved_count=int(ev_det.get("approved_count", 0)),
+                        filled_count=int(ev_det.get("successful_exec_count", 0)),
+                        failed_count=int(ev_det.get("failed_orders_count", 0)),
+                        gated_count=int(ev_det.get("gated_count", 0)),
+                        errors=ev_errs,
+                    )
 
         # 4. Bounded portfolio snapshot recording
         snapshot_recorded = False
@@ -1840,6 +2238,37 @@ class TraderDaemon(DaemonRunner):
             )
             self._last_snapshot_at = now
             snapshot_recorded = True
+
+        if (
+            self._enable_scheduled_digests
+            and not market_open
+            and is_nyse_trading_day(now_et.date())
+            and now_et.time() >= nyse_rth_close_et(now_et.date())
+            and self._last_scheduled_digest_date != session_date
+            and (self._discord_notifier is not None or bool(self.settings.discord_webhook_url.strip()))
+        ):
+            prior_digests = self.db.get_daemon_events(
+                daemon_name=self.daemon_name, event_type="daily_digest", limit=5
+            )
+            if any((d.get("details") or {}).get("session_date") == session_date for d in prior_digests):
+                self._last_scheduled_digest_date = session_date
+            else:
+                try:
+                    from agy_ops.notifications import build_daily_summary_discord_embed
+                    from agy_ops.reporting import build_daily_summary
+
+                    summary = build_daily_summary(self.data_dir, self.config_dir, now_utc=now)
+                    embed = build_daily_summary_discord_embed(summary)
+                    self._send_discord_embed(self.settings.discord_webhook_url.strip(), embed)
+                    self._last_scheduled_digest_date = session_date
+                    self.db.record_daemon_event(
+                        self.daemon_name,
+                        "daily_digest",
+                        {"session_date": session_date},
+                        timestamp=now,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("trader_scheduled_digest_failed", error=str(exc))
 
         has_exec_degradation = False
         last_exec_error: str | None = None

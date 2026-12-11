@@ -19,6 +19,7 @@ from agy_ops.daemons import (
     NewsNlpDaemon,
     TraderDaemon,
     configure_daemon_logging,
+    get_current_rss_mb,
     get_process_rss_mb,
 )
 from agy_ops.dashboard.app import create_dashboard_app, serve_dashboard, validate_dashboard_host
@@ -192,14 +193,15 @@ def _start_dashboard_heartbeat(
         db = StateDB(data_dir / "state.db")
         while not stop_event.is_set():
             try:
-                rss_mb = get_process_rss_mb()
+                rss_mb = get_current_rss_mb()
+                peak_rss_mb = get_process_rss_mb()
                 db.upsert_daemon_heartbeat(
                     "dashboard",
                     "healthy",
                     {
                         "pid": os.getpid(),
                         "rss_mb": rss_mb,
-                        "peak_rss_mb": rss_mb,
+                        "peak_rss_mb": peak_rss_mb,
                         "host": host,
                         "port": port,
                     },
@@ -226,7 +228,7 @@ def daemon_cmd(
     host: Annotated[
         str,
         typer.Option("--host", help="Dashboard bind host (localhost, private LAN IP, or 0.0.0.0/::)"),
-    ] = "0.0.0.0",
+    ] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Dashboard port")] = 8080,
     data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Override data directory")] = None,
     config_dir: Annotated[Path | None, typer.Option("--config-dir", help="Override config directory")] = None,
@@ -253,14 +255,15 @@ def daemon_cmd(
         if once:
             _ = create_dashboard_app(resolved_data, resolved_config)
             db = StateDB(resolved_data / "state.db")
-            rss_mb = get_process_rss_mb()
+            rss_mb = get_current_rss_mb()
+            peak_rss_mb = get_process_rss_mb()
             db.upsert_daemon_heartbeat(
                 "dashboard",
                 "healthy",
                 {
                     "pid": os.getpid(),
                     "rss_mb": rss_mb,
-                    "peak_rss_mb": rss_mb,
+                    "peak_rss_mb": peak_rss_mb,
                     "host": safe_host,
                     "port": port,
                 },
@@ -286,7 +289,13 @@ def daemon_cmd(
     elif svc == "news-nlp":
         runner = NewsNlpDaemon(settings, resolved_data, resolved_config)
     else:
-        runner = TraderDaemon(settings, resolved_data, resolved_config, require_env_file=True)
+        runner = TraderDaemon(
+            settings,
+            resolved_data,
+            resolved_config,
+            require_env_file=True,
+            enable_scheduled_digests=True,
+        )
 
     if once:
         try:
@@ -579,7 +588,7 @@ def _invoke_daemonctl(action: str, target: str, *, json_output: bool) -> dict[st
             f"Failed to execute /usr/bin/sudo {DAEMONCTL_PATH}: {exc}. Run once: {INSTALL_LAUNCHDAEMONS_CMD}",
             json_output=json_output,
         )
-        raise AssertionError("unreachable")  # pragma: no cover
+        raise AssertionError("unreachable") from exc  # pragma: no cover
 
     if proc.returncode != 0:
         combined = f"{proc.stderr}\n{proc.stdout}".lower()
@@ -624,7 +633,7 @@ def _invoke_daemonctl(action: str, target: str, *, json_output: bool) -> dict[st
             f"Invalid JSON from agy-daemonctl: {exc}",
             json_output=json_output,
         )
-        raise AssertionError("unreachable")  # pragma: no cover
+        raise AssertionError("unreachable") from exc  # pragma: no cover
 
     if not isinstance(payload, dict):
         _service_fail(

@@ -404,9 +404,8 @@ class HardRiskEngine:
 
         sector_headroom = max(0.0, self.config.max_sector_gross_pct * equity - cur_sector_gross)
 
-        effective_gross_cap = (
-            self.config.max_gross_exposure * min(1.0, max(0.0, dials.exposure_multiplier)) * equity
-        )
+        exp_mult = min(1.0, max(0.0, dials.exposure_multiplier))
+        effective_gross_cap = self.config.max_gross_exposure * exp_mult * equity
         gross_headroom = max(0.0, effective_gross_cap - cur_gross)
 
         if is_short_order:

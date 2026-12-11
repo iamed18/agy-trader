@@ -56,6 +56,7 @@ from agy_trader.core.config import (
     EnvSettings,
     load_app_config,
     load_universe,
+    resolve_repo_env_file,
 )
 from agy_trader.core.control_plane import ControlPlane, ControlPlaneError
 from agy_trader.core.models import AssetType, MacroPoint, NewsArticle
@@ -1322,10 +1323,10 @@ def status_cmd(
     recent_runs = db.get_recent_backtest_runs(limit=5)
     budget_allowed, budget_details = cp.check_llm_budget(app_cfg.llm_quota)
     universe, universe_error = load_universe_for_blackout(resolved_config)
-    env_path = Path(".env")
+    env_path, req_env = resolve_repo_env_file(config_dir=resolved_config)
     blackout = resolve_live_blackout(
-        env_file=env_path if env_path.exists() else None,
-        require_env_file=env_path.exists(),
+        env_file=env_path,
+        require_env_file=req_env,
         fallback_raw=settings.blackout_period,
         db=db,
         universe=universe,
@@ -1482,6 +1483,40 @@ def ops_resume(
         _fail(str(exc), json_output=json_output)
         return
     _emit_dials(dials, title="Entries Resumed", json_output=json_output)
+
+
+@ops_app.command("reset-hwm")
+def ops_reset_hwm(
+    ctx: typer.Context,
+    equity: Annotated[
+        float | None,
+        typer.Option("--equity", help="Explicit HWM equity (defaults to latest portfolio snapshot)"),
+    ] = None,
+    keep_paused: Annotated[
+        bool,
+        typer.Option("--keep-paused", help="Preserve pause_new_entries instead of unpausing"),
+    ] = False,
+    reason: Annotated[
+        str, typer.Option("--reason", help="Audit reason for HWM reset")
+    ] = "operator HWM reset",
+    actor: Annotated[str, typer.Option("--actor", help="Actor identifier")] = "ops",
+    data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Override data directory")] = None,
+    config_dir: Annotated[Path | None, typer.Option("--config-dir", help="Override config directory")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
+) -> None:
+    """Override portfolio high-water mark and optionally unpause drawdown halts."""
+    _, cp = _ops_control_plane(ctx, data_dir, config_dir)
+    try:
+        dials = cp.reset_hwm(
+            equity=equity,
+            unpause=not keep_paused,
+            actor=actor,
+            reason=reason,
+        )
+    except (ControlPlaneError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+        return
+    _emit_dials(dials, title="High-Water Mark Reset", json_output=json_output)
 
 
 @ops_app.command("set-exposure")
@@ -1673,6 +1708,10 @@ def emergency_flatten_cmd(
     ] = 100.0,
     data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Override data directory")] = None,
     config_dir: Annotated[Path | None, typer.Option("--config-dir", help="Override config directory")] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Path to .env file for BLACKOUT_PERIOD verification"),
+    ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
     """Pause new entries, cancel all open orders, and market-close all open Alpaca positions."""
@@ -1685,11 +1724,15 @@ def emergency_flatten_cmd(
 
     settings, resolved_data, resolved_config = _resolve_paths(ctx, data_dir, config_dir)
     db, _ = _open_stores(resolved_data)
+    env_path, req_env = resolve_repo_env_file(
+        config_dir=resolved_config, explicit_env_file=env_file
+    )
     try:
         with AlpacaBroker(
             settings,
             db,
-            env_file=Path(".env") if Path(".env").exists() else None,
+            env_file=env_path,
+            require_env_file=req_env,
             config_dir=resolved_config,
         ) as broker:
             result = broker.emergency_flatten(

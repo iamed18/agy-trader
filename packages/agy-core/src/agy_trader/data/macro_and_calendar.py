@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import math
 import re
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
 import yfinance as yf
 
+from agy_trader.core.calendar import nyse_rth_close_et
 from agy_trader.core.models import EarningsEvent, MacroPoint, ensure_utc
 from agy_trader.data.providers import EarningsProvider, EtfHoldingsProvider, MacroProvider
 
@@ -198,9 +199,8 @@ class YFinanceEtfHoldingsProvider(EtfHoldingsProvider):
                         continue
                     h_sym = str(raw_sym).strip().upper()
                     if not h_sym or h_sym == "NAN" or _HOLDING_TICKER_RE.fullmatch(h_sym) is None:
-                        logger.warning("Invalid holding ticker %r for %s; skipping ETF", raw_sym, sym)
-                        invalid_row = True
-                        break
+                        logger.debug("Skipping non-equity holding row %r for %s", raw_sym, sym)
+                        continue
                     try:
                         w = float(row[weight_col])
                     except (TypeError, ValueError):
@@ -257,7 +257,7 @@ def fetch_yfinance_consolidated_bars(
     if not clean_sym:
         return pd.DataFrame(columns=_BAR_COLS)
     try:
-        raw = yf.Ticker(clean_sym).history(period=period, interval=interval, auto_adjust=False)
+        raw = yf.Ticker(clean_sym).history(period=period, interval=interval, auto_adjust=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to fetch yfinance bars for %s (%s): %s", clean_sym, interval, exc)
         return pd.DataFrame(columns=_BAR_COLS)
@@ -279,7 +279,7 @@ def fetch_yfinance_consolidated_bars(
         if max_date_et is not None and d_et > max_date_et:
             continue
         if interval == "1d":
-            ts_utc = datetime.combine(d_et, time(16, 0), tzinfo=_NY_TZ).astimezone(UTC)
+            ts_utc = datetime.combine(d_et, nyse_rth_close_et(d_et), tzinfo=_NY_TZ).astimezone(UTC)
         rows.append(
             {
                 "timestamp": ts_utc,

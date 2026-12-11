@@ -686,7 +686,7 @@ def build_dynamic_pit_universe_schedule(
     first_trading_days: list[tuple[int, date, datetime]] = []
     seen_months: set[tuple[int, int]] = set()
 
-    for idx, (d, ts) in enumerate(zip(spy_dates, spy_timestamps)):
+    for idx, (d, ts) in enumerate(zip(spy_dates, spy_timestamps, strict=True)):
         month_key = (d.year, d.month)
         if month_key not in seen_months:
             seen_months.add(month_key)

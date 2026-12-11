@@ -5,7 +5,6 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 
@@ -170,8 +169,8 @@ class MarketDataDaemon(DaemonRunner):
         if not self.settings.alpaca_api_key.strip():
             return True
         try:
-            socket.getaddrinfo("data.alpaca.markets", 443, type=socket.SOCK_STREAM)
-            return True
+            with socket.create_connection(("data.alpaca.markets", 443), timeout=5.0):
+                return True
         except OSError:
             return False
 
@@ -180,9 +179,11 @@ class MarketDataDaemon(DaemonRunner):
         return bool(fn())
 
     def _canonical_daily_end(self, now_utc: datetime) -> datetime:
-        """Clamp 1d bar queries to 16:00 ET of the latest finalized NYSE session (blocks 23/5 evening rollover)."""
+        """Clamp 1d bar queries to RTH close ET of the latest finalized NYSE session."""
         completed_date = latest_completed_nyse_session_date(now_utc)
-        return ensure_utc(datetime.combine(completed_date, dt_time(16, 0), tzinfo=NY_TZ))
+        return ensure_utc(
+            datetime.combine(completed_date, nyse_rth_close_et(completed_date), tzinfo=NY_TZ)
+        )
 
     def _rebackfill_corporate_action_symbol(
         self,
@@ -283,19 +284,21 @@ class MarketDataDaemon(DaemonRunner):
         self,
         now_utc: datetime,
         *,
-        period: str = "2y",
+        period: str = "5y",
     ) -> int:
         if not self._use_consolidated_yf_for_comparison_benchmarks():
             return 0
         max_date_et = self._canonical_daily_end(now_utc).astimezone(NY_TZ).date()
         saved_total = 0
         for sym in self._comparison_benchmark_symbols():
+            existing = self.bar_store.load_bars(sym, timeframe="1d")
+            fetch_period = "5y" if len(existing) < 260 else period
             df = fetch_yfinance_consolidated_bars(
-                sym, period=period, interval="1d", max_date_et=max_date_et
+                sym, period=fetch_period, interval="1d", max_date_et=max_date_et
             )
             if not df.empty:
                 saved_total += self.bar_store.save_bars(
-                    sym, df, timeframe="1d", allow_overwrite=True
+                    sym, df, timeframe="1d", merge_overwrite=True
                 )
         return saved_total
 
@@ -356,7 +359,7 @@ class MarketDataDaemon(DaemonRunner):
                 alerts.extend(sym_alerts)
 
         if use_yf_comp:
-            bars_saved += self._sync_consolidated_comparison_benchmarks(now_utc, period="2y")
+            bars_saved += self._sync_consolidated_comparison_benchmarks(now_utc, period="5y")
 
         for sym in symbols:
             if len(self.bar_store.load_bars(sym, timeframe="1d")) < self.min_bars_required:
@@ -374,21 +377,27 @@ class MarketDataDaemon(DaemonRunner):
         now_utc: datetime,
         *,
         lookback_days: int,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         macro_saved = 0
         earnings_saved = 0
         sec_saved = 0
         etf_holdings_saved = 0
+        aux_errors: list[str] = []
         start_date = (now_utc - timedelta(days=lookback_days)).date()
         end_date = now_utc.date()
         equity_syms = self._equity_symbols()
         universe = load_universe(self.config_dir)
         etf_entries = [u for u in universe if u.asset_type == AssetType.etf]
         max_form4_per_symbol = 200
+        need_earnings = True
         try:
             app_cfg = load_app_config(self.config_dir)
             if app_cfg.strategy.w_insider <= 0.0:
                 max_form4_per_symbol = 0
+            need_earnings = (
+                app_cfg.risk.earnings_blackout_days is not None
+                or app_cfg.strategy.w_pead > 0.0
+            )
         except (FileNotFoundError, OSError, ValueError, TypeError, yaml.YAMLError):
             pass
 
@@ -406,14 +415,17 @@ class MarketDataDaemon(DaemonRunner):
                     macro_saved = self.db.upsert_macro(pts)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("macro_refresh_failed", error=str(exc))
+                aux_errors.append(f"macro:{exc}")
 
-            # 2. Earnings calendar (equities only — ETFs do not report corporate earnings)
-            try:
-                earn_prov = self._earnings_provider or YFinanceEarningsProvider()
-                events = earn_prov.fetch_earnings(equity_syms)
-                earnings_saved = self.db.upsert_earnings(events)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("earnings_refresh_failed", error=str(exc))
+            # 2. Earnings calendar (equities only; skipped when blackout & PEAD disabled unless injected)
+            if need_earnings or self._earnings_provider is not None:
+                try:
+                    earn_prov = self._earnings_provider or YFinanceEarningsProvider()
+                    events = earn_prov.fetch_earnings(equity_syms)
+                    earnings_saved = self.db.upsert_earnings(events)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("earnings_refresh_failed", error=str(exc))
+                    aux_errors.append(f"earnings:{exc}")
 
             # 3. SEC EDGAR Form 4 / 8-K (equities only)
             try:
@@ -434,6 +446,7 @@ class MarketDataDaemon(DaemonRunner):
                     sec_saved = self.db.upsert_sec_filings(filings)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("sec_refresh_failed", error=str(exc))
+                aux_errors.append(f"sec:{exc}")
 
             # 4. ETF top holdings (for BLACKOUT_PERIOD concentration rail)
             if etf_entries:
@@ -463,12 +476,14 @@ class MarketDataDaemon(DaemonRunner):
                             etf_holdings_saved += 1
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("etf_holdings_refresh_failed", error=str(exc))
+                    aux_errors.append(f"etf_holdings:{exc}")
 
         return {
             "macro_saved": macro_saved,
             "earnings_saved": earnings_saved,
             "sec_saved": sec_saved,
             "etf_holdings_saved": etf_holdings_saved,
+            "aux_errors": aux_errors,
         }
 
     def get_sleep_seconds(self, now_utc: datetime | None = None) -> float:
@@ -504,11 +519,12 @@ class MarketDataDaemon(DaemonRunner):
         symbols = self._universe_symbols()
 
         bar_summary: dict[str, Any] = {"bars_saved": 0, "below_min_bars": [], "alerts": []}
-        aux_summary: dict[str, int] = {
+        aux_summary: dict[str, Any] = {
             "macro_saved": 0,
             "earnings_saved": 0,
             "sec_saved": 0,
             "etf_holdings_saved": 0,
+            "aux_errors": [],
         }
         if self._boot_network_ok:
             try:
@@ -546,7 +562,15 @@ class MarketDataDaemon(DaemonRunner):
             boot_details,
             timestamp=now,
         )
-        status = "healthy" if (self._boot_network_ok and self._boot_backfill_done) else "degraded"
+        status = (
+            "healthy"
+            if (
+                self._boot_network_ok
+                and self._boot_backfill_done
+                and not aux_summary.get("aux_errors")
+            )
+            else "degraded"
+        )
         self.write_heartbeat(status, boot_details, now_utc=now)
         release_memory()
 
@@ -587,11 +611,12 @@ class MarketDataDaemon(DaemonRunner):
         eod_alerts: list[str] = []
         eod_failed = False
         pruned: dict[str, int] | None = None
-        aux_summary: dict[str, int] = {
+        aux_summary: dict[str, Any] = {
             "macro_saved": 0,
             "earnings_saved": 0,
             "sec_saved": 0,
             "etf_holdings_saved": 0,
+            "aux_errors": [],
         }
 
         eod_retry_ready = (
@@ -645,6 +670,10 @@ class MarketDataDaemon(DaemonRunner):
 
             if eod_sync_ok:
                 aux_summary = self._refresh_auxiliary_data(symbols, now, lookback_days=14)
+                aux_errs = list(aux_summary.get("aux_errors") or ())
+                if aux_errs:
+                    eod_failed = True
+                    eod_alerts.extend(aux_errs)
                 if self._last_prune_date != session_date:
                     pruned = self.db.prune_old_telemetry(keep_days=90, now_utc=now)
                     self._last_prune_date = session_date
@@ -680,6 +709,7 @@ class MarketDataDaemon(DaemonRunner):
             "eod_failed": eod_failed,
             "eod_bars_saved": eod_bars_saved,
             "alerts_count": len(eod_alerts),
+            "aux_errors": list(aux_summary.get("aux_errors") or ()),
         }
         self.write_heartbeat(hb_status, details, now_utc=now)
         return {"status": hb_status, **details}

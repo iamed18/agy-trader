@@ -17,9 +17,16 @@ from agy_trader.core.calendar import (
     is_nyse_rth_timestamp,
     is_nyse_trading_day,
     nyse_rth_close_cutoff_et,
+    nyse_rth_close_et,
     nyse_trading_days_apart,
 )
-from agy_trader.core.config import AppConfig, EnvSettings, load_app_config, load_universe
+from agy_trader.core.config import (
+    AppConfig,
+    EnvSettings,
+    load_app_config,
+    load_universe,
+    resolve_repo_env_file,
+)
 from agy_trader.core.models import AssetType, ControlDials, MacroPoint, ensure_utc
 from agy_trader.data.macro_and_calendar import FRED_SERIES_IDS
 from agy_trader.execution.alpaca_broker import (
@@ -274,7 +281,9 @@ def _evaluate_rebalance_schedule_health(
     }
 
 
-def _active_model(settings: EnvSettings) -> str:
+def _active_model(settings: EnvSettings, app_cfg: AppConfig | None = None) -> str:
+    if app_cfg is not None and app_cfg.strategy.w_news_sentiment <= 0.0:
+        return "lexicon-v1"
     return "ProsusAI/finbert" if settings.nlp_backend == "finbert" else "lexicon-v1"
 
 
@@ -286,11 +295,19 @@ def _resolve_ops_blackout(
 ) -> BlackoutResolution:
     resolved_settings = settings or EnvSettings()
     universe, universe_error = load_universe_for_blackout(config_dir)
-    env_path = Path(".env")
-    obs = [p["symbol"] for p in db.get_live_positions()] if db is not None else ()
+    env_path, req_env = resolve_repo_env_file(config_dir=config_dir)
+    obs: list[str] = []
+    if db is not None:
+        obs.extend(p["symbol"] for p in db.get_live_positions())
+        obs.extend(
+            str(o["symbol"])
+            for o in db.get_recent_live_orders(limit=200)
+            if str(o.get("status", "")).lower()
+            in {"new", "accepted", "pending_new", "partially_filled", "held", "accepted_for_bidding"}
+        )
     return resolve_live_blackout(
-        env_file=env_path if env_path.exists() else None,
-        require_env_file=env_path.exists(),
+        env_file=env_path,
+        require_env_file=req_env,
         fallback_raw=resolved_settings.blackout_period,
         db=db,
         universe=universe,
@@ -363,16 +380,25 @@ def build_readiness_report(
 
     # 2. Daemon heartbeats (market-open vs market-closed aware)
     heartbeats = db.get_daemon_heartbeats()
+    news_archive_optional = app_cfg.strategy.w_news_sentiment <= 0.0
     for name in DAEMON_NAMES:
         hb = heartbeats.get(name)
         max_age = _expected_heartbeat_max_age(name, market_open=market_open)
         if hb is None:
-            _add_check(
-                f"daemon:{name}",
-                "critical",
-                f"No heartbeat found for {name}",
-                max_age_seconds=max_age,
-            )
+            if name == "news-nlp" and news_archive_optional:
+                _add_check(
+                    "daemon:news-nlp",
+                    "ok",
+                    "news-nlp optional/inactive while w_news_sentiment <= 0.0",
+                    max_age_seconds=max_age,
+                )
+            else:
+                _add_check(
+                    f"daemon:{name}",
+                    "critical",
+                    f"No heartbeat found for {name}",
+                    max_age_seconds=max_age,
+                )
             continue
         hb_status = str(hb["status"]).lower()
         hb_dt = ensure_utc(datetime.fromisoformat(hb["last_heartbeat_at"]))
@@ -382,6 +408,14 @@ def build_readiness_report(
                 f"daemon:{name}",
                 "critical",
                 f"{name} reported status={hb_status}",
+                age_seconds=round(age_sec, 1),
+                daemon_status=hb_status,
+            )
+        elif name == "news-nlp" and news_archive_optional and hb_status != "degraded" and age_sec > max_age:
+            _add_check(
+                "daemon:news-nlp",
+                "ok",
+                f"news-nlp archive mode optional (last heartbeat {age_sec:.0f}s ago)",
                 age_seconds=round(age_sec, 1),
                 daemon_status=hb_status,
             )
@@ -482,7 +516,11 @@ def build_readiness_report(
 
     # 5. Earnings & SEC filings presence
     counts = db.get_summary_counts()
-    if counts["earnings_events"] == 0:
+    need_earnings = (
+        app_cfg.risk.earnings_blackout_days is not None
+        or app_cfg.strategy.w_pead > 0.0
+    )
+    if counts["earnings_events"] == 0 and need_earnings:
         _add_check(
             "earnings_sec",
             "degraded",
@@ -496,13 +534,20 @@ def build_readiness_report(
         )
 
     # 6. FinBERT / active scorer backlog
-    active_model = _active_model(settings)
+    active_model = _active_model(settings, app_cfg=app_cfg)
     unscored = db.count_unscored_news(scorer_model=active_model)
-    if unscored > 0:
+    if unscored > 0 and not news_archive_optional:
         _add_check(
             "sentiment_backlog",
             "degraded",
             f"{unscored} unscored news article(s) pending for {active_model}",
+            unscored=unscored,
+        )
+    elif unscored > 0:
+        _add_check(
+            "sentiment_backlog",
+            "ok",
+            f"{unscored} archive news article(s) pending for {active_model} (optional while w_news_sentiment <= 0.0)",
             unscored=unscored,
         )
     else:
@@ -1097,9 +1142,18 @@ def resolve_snapshot_benchmark_mark(
         if dates:
             idx = bisect.bisect_right(dates, d_et) - 1
             if idx >= 0:
-                val = closes[idx]
-                if math.isfinite(val) and val > 0.0:
-                    return val
+                bar_date = dates[idx]
+                age_days = (d_et - bar_date).days
+                snap_et_time = ts_utc.astimezone(NY_TZ).time()
+                post_close_same_day = (
+                    bar_date < d_et
+                    and is_nyse_trading_day(d_et)
+                    and snap_et_time >= nyse_rth_close_et(d_et)
+                )
+                if age_days <= 5 and not post_close_same_day:
+                    val = closes[idx]
+                    if math.isfinite(val) and val > 0.0:
+                        return val
     return None
 
 

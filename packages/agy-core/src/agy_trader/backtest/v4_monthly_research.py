@@ -1643,8 +1643,8 @@ def generate_v4_monthly_plots(
 
             sr_mid = float(np.min(mat_sr) + 0.60 * (np.max(mat_sr) - np.min(mat_sr)))
             cg_mid = float(np.min(mat_cg) + 0.62 * (np.max(mat_cg) - np.min(mat_cg)))
-            for i, kv in enumerate(ks):
-                for j, bv in enumerate(bufs):
+            for i, _kv in enumerate(ks):
+                for j, _bv in enumerate(bufs):
                     tc1 = "white" if mat_sr[i, j] > sr_mid else "#0F172A"
                     tc2 = "white" if mat_cg[i, j] > cg_mid else "#0F172A"
                     ax_hm_sr.text(j, i, f"{mat_sr[i, j]:.3f}\n(OOS {mat_oos_sr[i, j]:.2f})", ha="center", va="center", color=tc1, fontsize=8.5, fontweight="bold")

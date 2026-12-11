@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -69,12 +72,28 @@ class ParquetBarStore:
             raise ValueError("Symbol must not be empty")
         return self.base_dir / f"bars_{timeframe}" / f"{clean_symbol}.parquet"
 
+    @contextmanager
+    def _lock_symbol(self, target_path: Path) -> Iterator[None]:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = target_path.with_suffix(".parquet.lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
     def save_bars(
         self,
         symbol: str,
         df: pd.DataFrame,
         timeframe: str = "1d",
         allow_overwrite: bool = False,
+        *,
+        merge_overwrite: bool = False,
     ) -> int:
         missing_cols = [col for col in REQUIRED_BAR_COLUMNS if col not in df.columns]
         if missing_cols:
@@ -118,60 +137,81 @@ class ParquetBarStore:
         target_path = self.path_for(symbol, timeframe=timeframe)
         target_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if target_path.exists() and not allow_overwrite:
-            existing = pd.read_parquet(target_path)
-            if not existing.empty:
-                existing = existing.copy()
-                existing["timestamp"] = _normalize_timestamp_series(existing["timestamp"])
-                if "vwap" not in existing.columns:
-                    existing["vwap"] = float("nan")
-                existing = existing[CANONICAL_BAR_COLUMNS]
+        with self._lock_symbol(target_path):
+            if target_path.exists() and (not allow_overwrite or merge_overwrite):
+                existing = pd.read_parquet(target_path)
+                if not existing.empty:
+                    existing = existing.copy()
+                    existing["timestamp"] = _normalize_timestamp_series(existing["timestamp"])
+                    if "vwap" not in existing.columns:
+                        existing["vwap"] = float("nan")
+                    existing = existing[CANONICAL_BAR_COLUMNS]
 
-                existing_dedup = existing.drop_duplicates(subset=["timestamp"], keep="last")
-                work_dedup = work.drop_duplicates(subset=["timestamp"], keep="last")
-                overlap = existing_dedup[["timestamp", "close"]].merge(
-                    work_dedup[["timestamp", "close"]],
-                    on="timestamp",
-                    how="inner",
-                    suffixes=("_old", "_new"),
-                )
-                if not overlap.empty:
-                    rel_diff = (overlap["close_new"] - overlap["close_old"]).abs() / overlap[
-                        "close_old"
-                    ]
-                    if (rel_diff > 1e-4).any():
-                        max_diff = float(rel_diff.max())
-                        raise CorporateActionMismatchError(
-                            f"Overlapping close mismatch for {symbol.strip().upper()} "
-                            f"({timeframe}): max relative diff {max_diff:.6%} > 1e-4; "
-                            "pass allow_overwrite=True to replace existing bars."
-                        )
+                    existing_dedup = (
+                        existing.drop_duplicates(subset=["timestamp"], keep="last")
+                        .sort_values("timestamp", ascending=True)
+                    )
+                    work_dedup = (
+                        work.drop_duplicates(subset=["timestamp"], keep="last")
+                        .sort_values("timestamp", ascending=True)
+                    )
+                    overlap = existing_dedup[["timestamp", "close"]].merge(
+                        work_dedup[["timestamp", "close"]],
+                        on="timestamp",
+                        how="inner",
+                        suffixes=("_old", "_new"),
+                    )
+                    max_allowed_diff = 0.15 if merge_overwrite else 1e-4
+                    if not overlap.empty:
+                        rel_diff = (overlap["close_new"] - overlap["close_old"]).abs() / overlap[
+                            "close_old"
+                        ]
+                        if (rel_diff > max_allowed_diff).any():
+                            max_diff = float(rel_diff.max())
+                            raise CorporateActionMismatchError(
+                                f"Overlapping close mismatch for {symbol.strip().upper()} "
+                                f"({timeframe}): max relative diff {max_diff:.6%} > {max_allowed_diff:.1e}; "
+                                "pass allow_overwrite=True to replace existing bars."
+                            )
+                    elif (
+                        not merge_overwrite
+                        and work_dedup["timestamp"].min() > existing_dedup["timestamp"].max()
+                    ):
+                        prev_close = float(existing_dedup["close"].iloc[-1])
+                        next_open = float(work_dedup["open"].iloc[0])
+                        gap_ratio = abs(next_open / prev_close - 1.0)
+                        if gap_ratio > 0.45:
+                            raise CorporateActionMismatchError(
+                                f"Boundary discontinuity for {symbol.strip().upper()} "
+                                f"({timeframe}) on 0-overlap append: {gap_ratio:.2%} > 45%; "
+                                "pass allow_overwrite=True to refresh corporate-action adjusted history."
+                            )
 
-                combined = pd.concat([existing, work], ignore_index=True)
+                    combined = pd.concat([existing, work], ignore_index=True)
+                else:
+                    combined = work
             else:
                 combined = work
-        else:
-            combined = work
 
-        combined = (
-            combined.drop_duplicates(subset=["timestamp"], keep="last")
-            .sort_values("timestamp", ascending=True)
-            .reset_index(drop=True)
-        )
+            combined = (
+                combined.drop_duplicates(subset=["timestamp"], keep="last")
+                .sort_values("timestamp", ascending=True)
+                .reset_index(drop=True)
+            )
 
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(target_path.parent),
-            prefix=f".{target_path.stem}_",
-            suffix=".parquet.tmp",
-        )
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            combined.to_parquet(tmp_path, index=False)
-            os.replace(tmp_path, target_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(target_path.parent),
+                prefix=f".{target_path.stem}_",
+                suffix=".parquet.tmp",
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                combined.to_parquet(tmp_path, index=False)
+                os.replace(tmp_path, target_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
         return len(combined)
 

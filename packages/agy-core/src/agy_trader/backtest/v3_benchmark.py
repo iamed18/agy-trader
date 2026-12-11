@@ -1248,7 +1248,7 @@ def generate_v3_benchmark_plots(
             colors = [s[5] for s in stress_specs]
             bars_s = ax_stress.barh(y_s, cagrs, height=0.55, color=colors, alpha=0.88, edgecolor="#1E293B")
 
-            for idx, (b, spec) in enumerate(zip(bars_s, stress_specs, strict=True)):
+            for idx, (_b, spec) in enumerate(zip(bars_s, stress_specs, strict=True)):
                 _lbl, cagr, xs, dd, _turn = spec[0], spec[1], spec[2], spec[3], spec[4]
                 ha = "left" if cagr >= 0 else "right"
                 x_pos = (cagr + 0.35) if cagr >= 0 else (cagr - 0.35)

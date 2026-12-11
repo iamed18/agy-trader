@@ -87,6 +87,8 @@ class NewsNlpDaemon(DaemonRunner):
     def _expected_scorer_model(self) -> str:
         if self._scorer is not None:
             return self._scorer.model_name
+        if self._archive_mode:
+            return "lexicon-v1"
         return "ProsusAI/finbert" if self.settings.nlp_backend == "finbert" else "lexicon-v1"
 
     def get_sleep_seconds(self, now_utc: datetime | None = None) -> float:
@@ -103,7 +105,8 @@ class NewsNlpDaemon(DaemonRunner):
 
     def _get_scorer(self) -> SentimentScorer:
         if self._scorer is None:
-            self._scorer = create_sentiment_scorer(self.settings.nlp_backend)
+            backend = "lexicon" if self._archive_mode else self.settings.nlp_backend
+            self._scorer = create_sentiment_scorer(backend)
         return self._scorer
 
     def _default_network_check(self) -> bool:
@@ -112,8 +115,8 @@ class NewsNlpDaemon(DaemonRunner):
         if not self.settings.alpaca_api_key.strip():
             return True
         try:
-            socket.getaddrinfo("data.alpaca.markets", 443, type=socket.SOCK_STREAM)
-            return True
+            with socket.create_connection(("data.alpaca.markets", 443), timeout=5.0):
+                return True
         except OSError:
             return False
 

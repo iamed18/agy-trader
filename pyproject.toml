@@ -41,19 +41,25 @@ agy-ops = { workspace = true }
 line-length = 100
 target-version = "py312"
 
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["agy_trader", "agy_ops"]
 
 [tool.mypy]
 python_version = "3.12"
 mypy_path = ["packages/agy-core/src", "packages/agy-ops/src"]
+plugins = ["pydantic.mypy"]
 explicit_package_bases = true
 ignore_missing_imports = true
+check_untyped_defs = true
 strict = false
 warn_unused_ignores = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["-m", "not alpaca_paper"]
 markers = [
     "alpaca_paper: opt-in live Alpaca Paper integration tests (requires AGY_RUN_ALPACA_PAPER_TEST=1)",
 ]

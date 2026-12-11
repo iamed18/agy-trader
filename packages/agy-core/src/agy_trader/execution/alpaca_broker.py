@@ -1,14 +1,14 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import re
 import time
-import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Self
 from zoneinfo import ZoneInfo
@@ -24,6 +24,7 @@ from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
     MarketOrderRequest,
+    ReplaceOrderRequest,
     StopOrderRequest,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -53,6 +54,7 @@ _TERMINAL_ORDER_STATUSES = frozenset(
     }
 )
 _CANCEL_FALLBACK_ELIGIBLE_STATUSES = frozenset({"canceled", "expired", "done_for_day"})
+_MARKET_FALLBACK_SUBMITTABLE_STATUSES = frozenset({"canceled", "expired"})
 _OPEN_ORDER_STATUSES = frozenset(
     {
         "new",
@@ -176,6 +178,7 @@ class ReconciliationResult(_StrictExecutionModel):
     updated_orders: list[str] = Field(default_factory=list)
     failed_orders: list[str] = Field(default_factory=list)
     missing_stop_symbols: list[str] = Field(default_factory=list)
+    split_adjusted_symbols: list[str] = Field(default_factory=list)
     untouched_blackout_positions: list[str] = Field(default_factory=list)
     untouched_blackout_orders: list[str] = Field(default_factory=list)
     stop_sync_result: StopSyncResult | None = None
@@ -262,7 +265,12 @@ def _weighted_fill_price(
 def _is_not_found_error(exc: Exception) -> bool:
     status_code = getattr(exc, "status_code", None)
     msg = str(exc).lower()
-    return status_code == 404 or "404" in msg or "not found" in msg
+    return (
+        status_code == 404
+        or "40410000" in msg
+        or re.search(r"(?:^|[\s:(=\"'])404(?:$|[\s:,)\"'])", msg) is not None
+        or "order not found" in msg
+    )
 
 
 def _is_order_terminal_failure(status: str, filled_qty: float, requested_qty: float) -> bool:
@@ -278,9 +286,68 @@ def _open_order_remaining_qty(order: Any) -> float:
     )
 
 
+def _detect_corporate_action_split_ratio(
+    db_pos: Mapping[str, Any] | None,
+    broker_qty: float,
+    broker_avg_entry: float,
+    *,
+    has_recent_fills: bool = False,
+) -> float | None:
+    """Detect overnight forward/reverse stock split via cost-basis conservation without fills."""
+    if db_pos is None or has_recent_fills:
+        return None
+    raw_basis_qty = db_pos.get("stop_basis_qty")
+    if raw_basis_qty is None:
+        raw_basis_qty = db_pos.get("qty", 0.0)
+    raw_basis_entry = db_pos.get("stop_basis_avg_entry")
+    if raw_basis_entry is None:
+        raw_basis_entry = db_pos.get("avg_entry_price", 0.0)
+    basis_qty = float(raw_basis_qty or 0.0)
+    basis_entry = float(raw_basis_entry or 0.0)
+    if (
+        not math.isfinite(basis_qty)
+        or not math.isfinite(broker_qty)
+        or not math.isfinite(basis_entry)
+        or not math.isfinite(broker_avg_entry)
+        or abs(basis_qty) <= 1e-9
+        or abs(broker_qty) <= 1e-9
+        or basis_entry <= 0.0
+        or broker_avg_entry <= 0.0
+    ):
+        return None
+    if (basis_qty > 0.0) != (broker_qty > 0.0):
+        return None
+    qty_ratio = abs(broker_qty) / abs(basis_qty)
+    if qty_ratio <= 0.0 or abs(math.log(qty_ratio)) <= 0.15:
+        return None
+    entry_ratio = broker_avg_entry / basis_entry
+    notional_conservation = qty_ratio * entry_ratio
+    if 0.80 <= notional_conservation <= 1.25:
+        return qty_ratio
+    return None
+
+
+def _has_symbol_recent_fills(db: StateDB, symbol: str, since_iso: str | None) -> bool:
+    clean_sym = symbol.strip().upper()
+    if not clean_sym:
+        return False
+    for ord_row in db.get_recent_live_orders(limit=50):
+        if str(ord_row.get("symbol", "")).strip().upper() != clean_sym:
+            continue
+        if float(ord_row.get("filled_qty", 0.0) or 0.0) <= 1e-6:
+            continue
+        upd_iso = str(ord_row.get("updated_at", ""))
+        if since_iso is None or upd_iso >= since_iso:
+            return True
+    return False
+
+
 def _same_side_db_stop_price(
     db_pos: Mapping[str, Any] | None,
     signed_qty: float,
+    *,
+    broker_avg_entry: float | None = None,
+    has_recent_fills: bool = False,
 ) -> float | None:
     if db_pos is None:
         return None
@@ -291,9 +358,18 @@ def _same_side_db_stop_price(
     if not math.isfinite(px) or px <= 0.0:
         return None
     db_qty = float(db_pos.get("qty", 0.0))
-    if (db_qty > 1e-9 and signed_qty > 1e-9) or (db_qty < -1e-9 and signed_qty < -1e-9):
-        return px
-    return None
+    if not ((db_qty > 1e-9 and signed_qty > 1e-9) or (db_qty < -1e-9 and signed_qty < -1e-9)):
+        return None
+    if broker_avg_entry is not None:
+        split_ratio = _detect_corporate_action_split_ratio(
+            db_pos,
+            signed_qty,
+            broker_avg_entry,
+            has_recent_fills=has_recent_fills,
+        )
+        if split_ratio is not None:
+            return max(0.01, round(px / split_ratio, 4))
+    return px
 
 
 class AlpacaBroker:
@@ -448,8 +524,27 @@ class AlpacaBroker:
         )
         return resolved, observed
 
+    def _is_transient_http_error(self, exc: Exception) -> bool:
+        code = getattr(exc, "status_code", None)
+        if code in {429, 502, 503, 504}:
+            return True
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("429", "too many requests", "502 bad gateway", "503 service unavailable", "504 gateway"))
+
+    def _call_with_retry(self, fn: Callable[[], Any], *, max_attempts: int = 3) -> Any:
+        delay = 0.25
+        for attempt in range(max_attempts):
+            try:
+                return fn()
+            except Exception as exc:
+                if attempt + 1 >= max_attempts or not self._is_transient_http_error(exc):
+                    raise
+                self._sleep(delay)
+                delay *= 2.0
+        raise RuntimeError("unreachable")
+
     def get_account_state(self) -> dict[str, float]:
-        account = self.trading_client.get_account()
+        account = self._call_with_retry(self.trading_client.get_account)
         return {
             "equity": _req_float(getattr(account, "equity", 0.0)),
             "cash": _req_float(getattr(account, "cash", 0.0)),
@@ -458,7 +553,7 @@ class AlpacaBroker:
         }
 
     def get_broker_positions(self) -> dict[str, dict[str, float]]:
-        raw_positions = self.trading_client.get_all_positions() or []
+        raw_positions = self._call_with_retry(self.trading_client.get_all_positions) or []
         result: dict[str, dict[str, float]] = {}
         for pos in raw_positions:
             sym = str(getattr(pos, "symbol", "")).strip().upper()
@@ -489,28 +584,44 @@ class AlpacaBroker:
             }
         return result
 
-    def get_latest_quote(self, symbol: str) -> tuple[float | None, float | None]:
+    def get_latest_quote_with_ts(
+        self, symbol: str
+    ) -> tuple[float | None, float | None, datetime | None]:
         if self.quote_client is None:
-            return None, None
+            return None, None, None
         clean_sym = symbol.strip().upper()
         try:
             req = StockLatestQuoteRequest(symbol_or_symbols=clean_sym, feed=self._data_feed)
             resp = self.quote_client.get_stock_latest_quote(req)
             quote = resp.get(clean_sym) if isinstance(resp, Mapping) else resp
             if quote is None:
-                return None, None
+                return None, None, None
             bid = _opt_float(getattr(quote, "bid_price", None))
             ask = _opt_float(getattr(quote, "ask_price", None))
             valid_bid = bid if (bid is not None and bid > 0.0) else None
             valid_ask = ask if (ask is not None and ask > 0.0) else None
-            return valid_bid, valid_ask
+            raw_ts = getattr(quote, "timestamp", None)
+            q_ts: datetime | None = None
+            if isinstance(raw_ts, datetime) and raw_ts.tzinfo is not None:
+                q_ts = raw_ts.astimezone(UTC)
+            elif isinstance(raw_ts, str) and raw_ts.strip():
+                parsed_ts = datetime.fromisoformat(raw_ts.strip())
+                if parsed_ts.tzinfo is not None:
+                    q_ts = parsed_ts.astimezone(UTC)
+            return valid_bid, valid_ask, q_ts
         except Exception as exc:  # noqa: BLE001 - best-effort quote fetch falls back to reference_price
             logger.warning("alpaca_quote_unavailable", symbol=clean_sym, error=str(exc))
-            return None, None
+            return None, None, None
+
+    def get_latest_quote(self, symbol: str) -> tuple[float | None, float | None]:
+        bid, ask, _ = self.get_latest_quote_with_ts(symbol)
+        return bid, ask
 
     def _fetch_order_by_client_id(self, client_order_id: str) -> Any | None:
         try:
-            return self.trading_client.get_order_by_client_id(client_order_id)
+            return self._call_with_retry(
+                lambda: self.trading_client.get_order_by_client_id(client_order_id)
+            )
         except Exception as exc:
             if _is_not_found_error(exc):
                 return None
@@ -518,7 +629,9 @@ class AlpacaBroker:
 
     def _fetch_order_by_id(self, order_id: str) -> Any | None:
         try:
-            return self.trading_client.get_order_by_id(order_id)
+            return self._call_with_retry(
+                lambda: self.trading_client.get_order_by_id(order_id)
+            )
         except Exception as exc:
             if _is_not_found_error(exc):
                 return None
@@ -526,14 +639,47 @@ class AlpacaBroker:
 
     def _fetch_open_orders(self) -> list[Any]:
         req = GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)
-        return list(self.trading_client.get_orders(filter=req) or [])
+        return list(
+            self._call_with_retry(lambda: self.trading_client.get_orders(filter=req)) or []
+        )
+
+    def _find_recent_filled_stop_order(self, symbol: str) -> Any | None:
+        """Best-effort lookup of a recently filled stop order on ``symbol``."""
+        try:
+            req = GetOrdersRequest(
+                status=QueryOrderStatus.CLOSED,
+                symbols=[symbol],
+                limit=20,
+            )
+            closed = list(self.trading_client.get_orders(filter=req) or [])
+        except Exception:  # noqa: BLE001
+            return None
+        for ord_obj in closed:
+            sym = str(getattr(ord_obj, "symbol", "")).strip().upper()
+            otype = _enum_str(getattr(ord_obj, "order_type", None) or getattr(ord_obj, "type", None))
+            status = _enum_str(getattr(ord_obj, "status", ""))
+            if sym == symbol and otype in {"stop", "stop_limit"} and status == "filled":
+                return ord_obj
+        return None
 
     def _compute_limit_price_with_collar(
-        self, symbol: str, side: OrderSide, reference_price: float, collar_bps: float
+        self,
+        symbol: str,
+        side: OrderSide,
+        reference_price: float,
+        collar_bps: float,
+        *,
+        max_quote_age_minutes: float | None = None,
     ) -> float:
-        bid, ask = self.get_latest_quote(symbol)
+        bid, ask, quote_ts = self.get_latest_quote_with_ts(symbol)
         quote_usable = True
-        if bid is not None and ask is not None:
+        if (
+            max_quote_age_minutes is not None
+            and quote_ts is not None
+            and (self._now() - quote_ts).total_seconds() / 60.0 > max_quote_age_minutes
+        ):
+            quote_usable = False
+        if quote_usable and bid is not None and ask is not None:
             mid = 0.5 * (bid + ask)
             if (
                 bid <= 0.0
@@ -587,6 +733,40 @@ class AlpacaBroker:
             except Exception as exc:  # noqa: BLE001 - fall back to NYSE RTH calendar
                 logger.debug("alpaca_broker_clock_fallback", error=str(exc))
         return is_nyse_regular_open_at(now_utc)
+
+    def _check_rebalance_cutoff(
+        self,
+        now_utc: datetime,
+        session_close_utc: datetime | None = None,
+    ) -> tuple[bool, str | None]:
+        """Return (allowed, block_reason) enforcing the close - 90s market cutoff."""
+        if session_close_utc is not None:
+            cutoff = session_close_utc - timedelta(seconds=90)
+            if now_utc >= cutoff:
+                return False, "rebalance_close_cutoff_reached"
+        if hasattr(self.trading_client, "get_clock"):
+            try:
+                clock = self.trading_client.get_clock()
+                is_open = getattr(clock, "is_open", None)
+                if is_open is False:
+                    return False, "regular_market_closed"
+                raw_next_close = getattr(clock, "next_close", None)
+                next_close_utc: datetime | None = None
+                if isinstance(raw_next_close, datetime) and raw_next_close.tzinfo is not None:
+                    next_close_utc = raw_next_close.astimezone(UTC)
+                elif isinstance(raw_next_close, str) and raw_next_close.strip():
+                    parsed_close = datetime.fromisoformat(raw_next_close.strip())
+                    if parsed_close.tzinfo is not None:
+                        next_close_utc = parsed_close.astimezone(UTC)
+                if (
+                    next_close_utc is not None
+                    and next_close_utc.astimezone(_NY_TZ).date() == now_utc.astimezone(_NY_TZ).date()
+                    and now_utc >= next_close_utc - timedelta(seconds=90)
+                ):
+                    return False, "rebalance_close_cutoff_reached"
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("alpaca_cutoff_clock_fallback", error=str(exc))
+        return True, None
 
     def _persist_broker_order(
         self,
@@ -693,6 +873,7 @@ class AlpacaBroker:
         run_id: str,
         db_order: dict[str, Any] | None,
         broker_order: Any | None,
+        session_close_utc: datetime | None = None,
     ) -> OrderExecutionRecord:
         symbol = verdict.order.symbol
         side = verdict.order.side
@@ -901,6 +1082,55 @@ class AlpacaBroker:
                     slip=slip,
                     limit_px=limit_px,
                     adopted_existing=True,
+                    session_close_utc=session_close_utc,
+                )
+        elif (
+            broker_order is not None
+            and status in _MARKET_FALLBACK_SUBMITTABLE_STATUSES
+            and f_qty < adopted_qty - 1e-6
+        ):
+            intent = self.db.get_execution_intent_by_limit_cid(cid)
+            if f_qty > 1e-6 or (
+                intent is not None and intent["state"] == "canceled_awaiting_fallback"
+            ):
+                adopted_verdict = (
+                    verdict.model_copy(update={"adjusted_qty": adopted_qty})
+                    if abs(adopted_qty - float(verdict.adjusted_qty)) > 1e-9
+                    else verdict
+                )
+                return self._complete_limit_and_fallback(
+                    cid=cid,
+                    mkt_cid=mkt_cid,
+                    verdict=adopted_verdict,
+                    run_id=run_id,
+                    b_id=b_id,
+                    status=status,
+                    f_qty=f_qty,
+                    f_px=f_px,
+                    slip=slip,
+                    limit_px=limit_px,
+                    adopted_existing=True,
+                    session_close_utc=session_close_utc,
+                )
+            if status == "filled" or f_qty >= adopted_qty - 1e-6:
+                err_msg = None
+            elif _is_order_terminal_failure(status, f_qty, adopted_qty) and err_msg is None:
+                err_msg = (
+                    f"{symbol}: adopted order {cid} ended in {status} "
+                    f"(filled={f_qty:.6g}/{adopted_qty:.6g})"
+                )
+                self._persist_broker_order(
+                    broker_order,
+                    client_order_id=cid,
+                    run_id=run_id,
+                    symbol=symbol,
+                    side=side,
+                    order_type=order_type,
+                    qty=adopted_qty,
+                    reference_price=ref_px,
+                    is_risk_reducing=is_rr,
+                    limit_price=limit_px,
+                    error_message=err_msg,
                 )
         else:
             if status == "filled" or f_qty >= adopted_qty - 1e-6:
@@ -959,6 +1189,7 @@ class AlpacaBroker:
         slip: float | None,
         limit_px: float | None,
         adopted_existing: bool,
+        session_close_utc: datetime | None = None,
     ) -> OrderExecutionRecord:
         """Poll an open limit order, cancel on timeout, and submit terminal-gated market fallback."""
         symbol = verdict.order.symbol
@@ -1090,14 +1321,20 @@ class AlpacaBroker:
             )
 
         # CRITICAL #2: Only submit fallback market order when limit cancel reached a safe terminal
-        # state (canceled/expired/done_for_day). Never race a non-terminal pending_cancel order!
-        if status not in _CANCEL_FALLBACK_ELIGIBLE_STATUSES:
+        # state (canceled/expired) and market close cutoff has NOT elapsed.
+        # Never race pending_cancel, and never submit DAY market fallback on done_for_day!
+        if status not in _MARKET_FALLBACK_SUBMITTABLE_STATUSES:
             err_msg = (
-                f"{symbol}: order {cid} {status} by broker"
-                if status in {"rejected", "suspended", "replaced"}
+                f"{symbol}: limit order {cid} ended in {status} at market close; "
+                "skipping market fallback to prevent overnight DAY queue"
+                if status == "done_for_day"
                 else (
-                    f"{symbol}: limit order {cid} remained non-terminal ({status}) after cancel "
-                    "timeout; skipping market fallback to prevent double-fill"
+                    f"{symbol}: order {cid} {status} by broker"
+                    if status in {"rejected", "suspended", "replaced"}
+                    else (
+                        f"{symbol}: limit order {cid} remained non-terminal ({status}) after cancel "
+                        "timeout; skipping market fallback to prevent double-fill"
+                    )
                 )
             )
             now = self._now()
@@ -1218,6 +1455,51 @@ class AlpacaBroker:
                     adopted_existing=adopted_existing,
                     error=mkt_blk_err,
                 )
+            allowed_cutoff, cutoff_reason = self._check_rebalance_cutoff(
+                self._now(), session_close_utc=session_close_utc
+            )
+            if not allowed_cutoff:
+                cut_err = (
+                    f"{symbol}: {cutoff_reason} before market fallback; "
+                    "skipping market submit to prevent overnight DAY queue"
+                )
+                now_cut = self._now()
+                self.db.upsert_live_order(
+                    client_order_id=cid,
+                    broker_order_id=b_id,
+                    run_id=run_id,
+                    symbol=symbol,
+                    side=side.value,
+                    order_type="limit",
+                    qty=req_qty,
+                    limit_price=limit_px,
+                    status=status,
+                    filled_qty=f_qty,
+                    filled_avg_price=f_px,
+                    reference_price=ref_px,
+                    realized_slippage_bps=slip,
+                    is_risk_reducing=is_rr,
+                    error_message=cut_err,
+                    submitted_at=now_cut,
+                    updated_at=now_cut,
+                )
+                return OrderExecutionRecord(
+                    client_order_id=cid,
+                    broker_order_id=b_id,
+                    symbol=symbol,
+                    side=side,
+                    order_type="limit",
+                    requested_qty=req_qty,
+                    filled_qty=f_qty,
+                    filled_avg_price=f_px,
+                    reference_price=ref_px,
+                    limit_price=limit_px,
+                    realized_slippage_bps=slip,
+                    status=status,
+                    is_risk_reducing=is_rr,
+                    adopted_existing=adopted_existing,
+                    error=cut_err,
+                )
             mkt_req = MarketOrderRequest(
                 symbol=symbol,
                 qty=remaining_qty,
@@ -1225,7 +1507,7 @@ class AlpacaBroker:
                 time_in_force=TimeInForce.DAY,
                 client_order_id=mkt_cid,
             )
-            mkt_order = self.trading_client.submit_order(mkt_req)
+            mkt_order = self._call_with_retry(lambda: self.trading_client.submit_order(mkt_req))
 
         latest_mkt_order = mkt_order
         m_bid, m_status, m_qty, m_px, _ = self._persist_broker_order(
@@ -1297,314 +1579,80 @@ class AlpacaBroker:
             error=m_err,
         )
 
-    def _execute_single_verdict(
-        self,
-        verdict: RiskVerdict,
-        *,
-        session_date: str,
-        checkpoint: str,
-        run_id: str,
-        leg_main: str = "main",
-        leg_mkt: str = "mkt",
+    @staticmethod
+    def _finalize_release_record(
+        req_qty: float,
+        side: OrderSide,
+        ref_px: float,
+        stop_filled_qty: float,
+        stop_filled_avg_price: float | None,
+        rec: OrderExecutionRecord,
     ) -> OrderExecutionRecord:
-        symbol = verdict.order.symbol
-        side = verdict.order.side
-        req_qty = float(verdict.adjusted_qty)
-        ref_px = float(verdict.order.reference_price)
-        is_rr = bool(verdict.order.is_risk_reducing)
-
-        cid = build_client_order_id(session_date, checkpoint, symbol, side, leg=leg_main)
-        mkt_cid = build_client_order_id(session_date, checkpoint, symbol, side, leg=leg_mkt)
-
-        db_order = self.db.get_live_order(cid)
-        broker_order = self._fetch_order_by_client_id(cid)
-        if broker_order is not None or (
-            db_order is not None
-            and db_order["status"] not in {"rejected", "error", "skipped_pass1_gate", "blocked_blackout"}
-        ):
-            return self._adopt_existing_order(
-                cid=cid,
-                mkt_cid=mkt_cid,
-                verdict=verdict,
-                run_id=run_id,
-                db_order=db_order,
-                broker_order=broker_order,
-            )
-
-        release = self._release_blocking_stops_for_order(
-            symbol=symbol,
-            side=side,
-            req_qty=req_qty,
-            is_risk_reducing=is_rr,
+        if stop_filled_qty <= 0.0:
+            return rec
+        agg_filled = min(req_qty, stop_filled_qty + rec.filled_qty)
+        agg_px = _weighted_fill_price(
+            stop_filled_qty,
+            stop_filled_avg_price,
+            rec.filled_qty,
+            rec.filled_avg_price,
         )
-        if not release.ok:
-            if release.blocked_blackout:
-                filled_blk = min(req_qty, release.stop_filled_qty)
-                slip_blk = compute_slippage_bps(side, ref_px, release.stop_filled_avg_price)
-                now_blk = self._now()
-                self.db.upsert_live_order(
-                    client_order_id=cid,
-                    broker_order_id=release.filled_stop_broker_order_id,
-                    run_id=run_id,
-                    symbol=symbol,
-                    side=side.value,
-                    order_type="limit",
-                    qty=req_qty,
-                    status="blocked_blackout",
-                    filled_qty=filled_blk,
-                    filled_avg_price=release.stop_filled_avg_price,
-                    reference_price=ref_px,
-                    realized_slippage_bps=slip_blk,
-                    is_risk_reducing=is_rr,
-                    error_message=release.error,
-                    submitted_at=now_blk,
-                    updated_at=now_blk,
-                )
-                return OrderExecutionRecord(
-                    client_order_id=cid,
-                    symbol=symbol,
-                    side=side,
-                    order_type="limit",
-                    requested_qty=req_qty,
-                    filled_qty=filled_blk,
-                    filled_avg_price=release.stop_filled_avg_price,
-                    reference_price=ref_px,
-                    realized_slippage_bps=slip_blk,
-                    status="blocked_blackout",
-                    is_risk_reducing=is_rr,
-                    error=release.error,
-                )
-            if release.opposite_stop_filled:
-                now = self._now()
-                self.db.upsert_live_order(
-                    client_order_id=cid,
-                    broker_order_id=release.filled_stop_broker_order_id,
-                    run_id=run_id,
-                    symbol=symbol,
-                    side=side.value,
-                    order_type="limit",
-                    qty=req_qty,
-                    status="canceled",
-                    filled_qty=0.0,
-                    reference_price=ref_px,
-                    is_risk_reducing=is_rr,
-                    error_message=release.error,
-                    submitted_at=now,
-                    updated_at=now,
-                )
-                return OrderExecutionRecord(
-                    client_order_id=cid,
-                    broker_order_id=release.filled_stop_broker_order_id,
-                    symbol=symbol,
-                    side=side,
-                    order_type="limit",
-                    requested_qty=req_qty,
-                    filled_qty=0.0,
-                    reference_price=ref_px,
-                    status="canceled",
-                    is_risk_reducing=is_rr,
-                    error=release.error,
-                )
-            now = self._now()
-            self.db.upsert_live_order(
-                client_order_id=cid,
-                run_id=run_id,
-                symbol=symbol,
-                side=side.value,
-                order_type="limit",
-                qty=req_qty,
-                status="error",
-                filled_qty=0.0,
-                reference_price=ref_px,
-                is_risk_reducing=is_rr,
-                error_message=release.error,
-                submitted_at=now,
-                updated_at=now,
-            )
-            return OrderExecutionRecord(
-                client_order_id=cid,
-                symbol=symbol,
-                side=side,
-                order_type="limit",
-                requested_qty=req_qty,
-                filled_qty=0.0,
-                reference_price=ref_px,
-                status="error",
-                is_risk_reducing=is_rr,
-                error=release.error,
-            )
-
-        if release.adjusted_qty <= 1e-6:
-            now = self._now()
-            if release.stop_filled_qty > 0.0:
-                filled_via_stop = min(req_qty, release.stop_filled_qty)
-                slip_stop = compute_slippage_bps(side, ref_px, release.stop_filled_avg_price)
-                self.db.upsert_live_order(
-                    client_order_id=cid,
-                    broker_order_id=release.filled_stop_broker_order_id,
-                    run_id=run_id,
-                    symbol=symbol,
-                    side=side.value,
-                    order_type="stop",
-                    qty=req_qty,
-                    status="filled",
-                    filled_qty=filled_via_stop,
-                    filled_avg_price=release.stop_filled_avg_price,
-                    reference_price=ref_px,
-                    realized_slippage_bps=slip_stop,
-                    is_risk_reducing=is_rr,
-                    submitted_at=now,
-                    updated_at=now,
-                )
-                return OrderExecutionRecord(
-                    client_order_id=cid,
-                    broker_order_id=release.filled_stop_broker_order_id,
-                    symbol=symbol,
-                    side=side,
-                    order_type="stop",
-                    requested_qty=req_qty,
-                    filled_qty=filled_via_stop,
-                    filled_avg_price=release.stop_filled_avg_price,
-                    reference_price=ref_px,
-                    realized_slippage_bps=slip_stop,
-                    status="filled",
-                    is_risk_reducing=is_rr,
-                )
-            no_pos_err = f"{symbol}: no reducible position remaining after blocking-stop release"
-            self.db.upsert_live_order(
-                client_order_id=cid,
-                run_id=run_id,
-                symbol=symbol,
-                side=side.value,
-                order_type="limit",
-                qty=req_qty,
-                status="canceled",
-                filled_qty=0.0,
-                reference_price=ref_px,
-                is_risk_reducing=is_rr,
-                error_message=no_pos_err,
-                submitted_at=now,
-                updated_at=now,
-            )
-            return OrderExecutionRecord(
-                client_order_id=cid,
-                symbol=symbol,
-                side=side,
-                order_type="limit",
-                requested_qty=req_qty,
-                filled_qty=0.0,
-                reference_price=ref_px,
-                status="canceled",
-                is_risk_reducing=is_rr,
-                error=no_pos_err,
-            )
-
-        if release.canceled_stop_ids:
-            # Re-check BLACKOUT_PERIOD after async stop cancellation before submitting
-            blackout_post_release = self.resolve_blackout_state(
-                now_utc=self._now(),
-                observed_broker_symbols=(symbol,),
-            )
-            if blackout_post_release.halted or symbol in blackout_post_release.frozen_symbols:
-                blk_err = (
-                    f"{symbol}: BLACKOUT_PERIOD activated during blocking-stop release "
-                    f"({blackout_post_release.halt_reason or 'frozen'}); aborting submit"
-                )
-                filled_blk = min(req_qty, release.stop_filled_qty)
-                slip_blk = compute_slippage_bps(side, ref_px, release.stop_filled_avg_price)
-                now_blk = self._now()
-                self.db.upsert_live_order(
-                    client_order_id=cid,
-                    broker_order_id=release.filled_stop_broker_order_id,
-                    run_id=run_id,
-                    symbol=symbol,
-                    side=side.value,
-                    order_type="limit",
-                    qty=req_qty,
-                    status="blocked_blackout",
-                    filled_qty=filled_blk,
-                    filled_avg_price=release.stop_filled_avg_price,
-                    reference_price=ref_px,
-                    realized_slippage_bps=slip_blk,
-                    is_risk_reducing=is_rr,
-                    error_message=blk_err,
-                    submitted_at=now_blk,
-                    updated_at=now_blk,
-                )
-                return OrderExecutionRecord(
-                    client_order_id=cid,
-                    symbol=symbol,
-                    side=side,
-                    order_type="limit",
-                    requested_qty=req_qty,
-                    filled_qty=filled_blk,
-                    filled_avg_price=release.stop_filled_avg_price,
-                    reference_price=ref_px,
-                    realized_slippage_bps=slip_blk,
-                    status="blocked_blackout",
-                    is_risk_reducing=is_rr,
-                    error=blk_err,
-                )
-
-        submit_qty = release.adjusted_qty
-        effective_verdict = (
-            verdict.model_copy(update={"adjusted_qty": submit_qty})
-            if submit_qty < req_qty - 1e-9
-            else verdict
+        return rec.model_copy(
+            update={
+                "requested_qty": req_qty,
+                "filled_qty": agg_filled,
+                "filled_avg_price": agg_px,
+                "realized_slippage_bps": compute_slippage_bps(side, ref_px, agg_px),
+            }
         )
 
-        limit_px = self._compute_limit_price(symbol, side, ref_px)
-        limit_req = LimitOrderRequest(
-            symbol=symbol,
-            qty=submit_qty,
-            side=_to_alpaca_side(side),
-            time_in_force=TimeInForce.DAY,
-            limit_price=limit_px,
-            client_order_id=cid,
-        )
-        submitted = self.trading_client.submit_order(limit_req)
-        b_id, status, f_qty, f_px, slip = self._persist_broker_order(
-            submitted,
-            client_order_id=cid,
-            run_id=run_id,
-            symbol=symbol,
-            side=side,
-            order_type="limit",
-            qty=submit_qty,
-            reference_price=ref_px,
-            is_risk_reducing=is_rr,
-            limit_price=limit_px,
-        )
-        rec = self._complete_limit_and_fallback(
-            cid=cid,
-            mkt_cid=mkt_cid,
-            verdict=effective_verdict,
-            run_id=run_id,
-            b_id=b_id,
-            status=status,
-            f_qty=f_qty,
-            f_px=f_px,
-            slip=slip,
-            limit_px=limit_px,
-            adopted_existing=False,
-        )
-        if release.stop_filled_qty > 0.0:
-            agg_filled = min(req_qty, release.stop_filled_qty + rec.filled_qty)
-            agg_px = _weighted_fill_price(
-                release.stop_filled_qty,
-                release.stop_filled_avg_price,
-                rec.filled_qty,
-                rec.filled_avg_price,
-            )
-            return rec.model_copy(
-                update={
-                    "requested_qty": req_qty,
-                    "filled_qty": agg_filled,
-                    "filled_avg_price": agg_px,
-                    "realized_slippage_bps": compute_slippage_bps(side, ref_px, agg_px),
-                }
-            )
-        return rec
+    def _poll_order_entries_batch(
+        self,
+        entries: Sequence[dict[str, Any]],
+        *,
+        timeout_seconds: float,
+        id_key: str,
+        cid_key: str,
+        order_key: str,
+        on_update: Callable[[dict[str, Any], Any], None] | None = None,
+        on_error: Callable[[dict[str, Any], Exception], None] | None = None,
+    ) -> None:
+        """Poll a batch of open broker orders concurrently against a single shared deadline."""
+        active = [e for e in entries if e.get("_poll_active", True)]
+        if not active:
+            return
+        started = self._now()
+        while True:
+            still_open: list[dict[str, Any]] = []
+            for entry in active:
+                try:
+                    latest: Any | None = None
+                    b_id = entry.get(id_key)
+                    cid = str(entry.get(cid_key) or "")
+                    if b_id is not None:
+                        latest = self._fetch_order_by_id(str(b_id))
+                    if latest is None and cid:
+                        latest = self._fetch_order_by_client_id(cid)
+                    if latest is not None:
+                        entry[order_key] = latest
+                        if on_update is not None:
+                            on_update(entry, latest)
+                        st = _enum_str(getattr(latest, "status", ""))
+                        if st in _TERMINAL_ORDER_STATUSES:
+                            entry["_poll_active"] = False
+                            continue
+                    still_open.append(entry)
+                except Exception as exc:  # noqa: BLE001 - isolate per-order poll errors
+                    entry["_poll_active"] = False
+                    if on_error is not None:
+                        on_error(entry, exc)
+            active = still_open
+            if not active:
+                return
+            elapsed = (self._now() - started).total_seconds()
+            if elapsed >= timeout_seconds:
+                return
+            self._sleep(self.poll_interval_seconds)
 
     def execute_verdicts(
         self,
@@ -1613,6 +1661,7 @@ class AlpacaBroker:
         session_date: str,
         checkpoint: str,
         run_id: str,
+        session_close_utc: datetime | None = None,
     ) -> ExecutionReport:
         """Execute HardRiskEngine-approved verdicts: Pass 1 (risk-reducing) before Pass 2."""
         validate_trading_mode(self.settings)
@@ -1642,13 +1691,13 @@ class AlpacaBroker:
             occ_counts[key] = occ + 1
             return f"p{pass_num}m{occ}", f"p{pass_num}k{occ}"
 
-        def _record_blocked_blackout(
+        def _make_blocked_blackout_record(
             verdict: RiskVerdict,
             cid: str,
             blk_err: str,
             *,
             append_error: bool = True,
-        ) -> None:
+        ) -> OrderExecutionRecord:
             if append_error:
                 errors.append(blk_err)
             now_blk = self._now()
@@ -1678,18 +1727,27 @@ class AlpacaBroker:
                 error=blk_err,
                 event="alpaca_order_blocked_blackout",
             )
+            return OrderExecutionRecord(
+                client_order_id=cid,
+                symbol=verdict.order.symbol,
+                side=verdict.order.side,
+                order_type="limit",
+                requested_qty=float(verdict.adjusted_qty),
+                reference_price=float(verdict.order.reference_price),
+                status="blocked_blackout",
+                is_risk_reducing=bool(verdict.order.is_risk_reducing),
+                error=blk_err,
+            )
+
+        def _record_blocked_blackout(
+            verdict: RiskVerdict,
+            cid: str,
+            blk_err: str,
+            *,
+            append_error: bool = True,
+        ) -> None:
             records.append(
-                OrderExecutionRecord(
-                    client_order_id=cid,
-                    symbol=verdict.order.symbol,
-                    side=verdict.order.side,
-                    order_type="limit",
-                    requested_qty=float(verdict.adjusted_qty),
-                    reference_price=float(verdict.order.reference_price),
-                    status="blocked_blackout",
-                    is_risk_reducing=bool(verdict.order.is_risk_reducing),
-                    error=blk_err,
-                )
+                _make_blocked_blackout_record(verdict, cid, blk_err, append_error=append_error)
             )
 
         def _record_execution_failures(rec: OrderExecutionRecord) -> None:
@@ -1767,6 +1825,7 @@ class AlpacaBroker:
 
         pass1 = [v for v in executable_approved if v.order.is_risk_reducing]
         pass2 = [v for v in executable_approved if not v.order.is_risk_reducing]
+        pre_batch_positions = self.get_broker_positions()
 
         def _handle_exception(
             verdict: RiskVerdict, cid: str, exc: Exception
@@ -1782,8 +1841,6 @@ class AlpacaBroker:
                 is_risk_reducing=verdict.order.is_risk_reducing,
                 error=str(exc),
             )
-            # MEDIUM #10: Preserve already-submitted broker or DB order state if exception occurred
-            # during polling/handling rather than overwriting to "error".
             existing_broker: Any | None = None
             try:
                 existing_broker = self._fetch_order_by_client_id(cid)
@@ -1878,131 +1935,1132 @@ class AlpacaBroker:
                 error=str(exc),
             )
 
-        # Pass 1: risk-reducing exits/trims
-        for verdict in pass1:
-            leg_main, leg_mkt = _next_legs(1, verdict)
-            cid = build_client_order_id(
-                session_date, checkpoint, verdict.order.symbol, verdict.order.side, leg=leg_main
+        def _upsert_intent(
+            *,
+            cid: str,
+            mkt_cid: str,
+            verdict: RiskVerdict,
+            pass_num: int,
+            state: str,
+            limit_filled: float = 0.0,
+            fallback_filled: float = 0.0,
+            err: str | None = None,
+        ) -> None:
+            pre_pos = pre_batch_positions.get(verdict.order.symbol)
+            pre_qty = float(pre_pos["qty"]) if pre_pos is not None else 0.0
+            self.db.upsert_execution_intent(
+                intent_id=cid,
+                run_id=run_id,
+                session_date=session_date,
+                checkpoint=checkpoint,
+                symbol=verdict.order.symbol,
+                pass_num=pass_num,
+                side=verdict.order.side.value,
+                is_risk_reducing=bool(verdict.order.is_risk_reducing),
+                requested_qty=float(verdict.adjusted_qty),
+                pre_trade_broker_qty=pre_qty,
+                limit_client_order_id=cid,
+                fallback_client_order_id=mkt_cid,
+                limit_filled_qty=limit_filled,
+                fallback_filled_qty=fallback_filled,
+                state=state,
+                error_message=err,
             )
-            blackout_now = self.resolve_blackout_state(
-                now_utc=self._now(),
-                observed_broker_symbols=observed_symbols,
-            )
-            if blackout_now.halted or verdict.order.symbol in blackout_now.frozen_symbols:
-                blk_err = (
-                    f"BLACKOUT_PERIOD halt active ({blackout_now.halt_reason}); all orders blocked"
-                    if blackout_now.halted
-                    else f"{verdict.order.symbol}: blocked by BLACKOUT_PERIOD compliance rail"
-                )
-                _record_blocked_blackout(verdict, cid, blk_err)
-                failed_pass1_symbols.add(verdict.order.symbol)
-                any_pass1_complete_failure = True
-                continue
-            try:
-                rec = self._execute_single_verdict(
-                    verdict,
-                    session_date=session_date,
-                    checkpoint=checkpoint,
-                    run_id=run_id,
-                    leg_main=leg_main,
-                    leg_mkt=leg_mkt,
-                )
-                records.append(rec)
-                _record_execution_failures(rec)
 
-                if (
-                    rec.status in {"rejected", "error", "blocked_blackout"}
-                    or rec.filled_qty <= 1e-6
-                ):
-                    failed_pass1_symbols.add(rec.symbol)
-                    any_pass1_complete_failure = True
-                elif rec.filled_qty < rec.requested_qty - 1e-6 or rec.status != "filled":
-                    failed_pass1_symbols.add(rec.symbol)
-            except Exception as exc:  # noqa: BLE001 - isolate per-order SDK/network exceptions
-                rec = _handle_exception(verdict, cid, exc)
-                records.append(rec)
-                failed_pass1_symbols.add(verdict.order.symbol)
-                if rec.filled_qty <= 1e-6:
-                    any_pass1_complete_failure = True
+        def _execute_pass_batch(
+            pass_verdicts: Sequence[RiskVerdict], pass_num: int
+        ) -> list[OrderExecutionRecord]:
+            nonlocal any_pass1_complete_failure
+            if not pass_verdicts:
+                return []
+            pass_results: list[OrderExecutionRecord | None] = [None] * len(pass_verdicts)
+            pending: list[dict[str, Any]] = []
 
-        # Pass 2: risk-increasing entries/adds (gated on Pass-1 health)
-        for verdict in pass2:
-            leg_main, leg_mkt = _next_legs(2, verdict)
-            cid = build_client_order_id(
-                session_date, checkpoint, verdict.order.symbol, verdict.order.side, leg=leg_main
-            )
-            if any_pass1_complete_failure or verdict.order.symbol in failed_pass1_symbols:
-                gate_err = (
-                    f"{verdict.order.symbol}: Pass-2 entry gated due to Pass-1 failure/under-fill"
-                )
-                errors.append(gate_err)
-                self._log_order_failure(
-                    symbol=verdict.order.symbol,
-                    side=verdict.order.side,
-                    client_order_id=cid,
-                    status="skipped_pass1_gate",
-                    requested_qty=verdict.adjusted_qty,
-                    filled_qty=0.0,
-                    is_risk_reducing=False,
-                    error=gate_err,
-                    event="alpaca_order_gated_pass1_failure",
-                )
-                gate_now = self._now()
-                self.db.upsert_live_order(
-                    client_order_id=cid,
-                    run_id=run_id,
-                    symbol=verdict.order.symbol,
-                    side=verdict.order.side.value,
-                    order_type="limit",
-                    qty=verdict.adjusted_qty,
-                    status="skipped_pass1_gate",
-                    reference_price=verdict.order.reference_price,
-                    is_risk_reducing=False,
-                    error_message=gate_err,
-                    submitted_at=gate_now,
-                    updated_at=gate_now,
-                )
-                records.append(
-                    OrderExecutionRecord(
+            # Stage A: blackout/gate check, intent registration, adoption, stop release, submit limits
+            for idx, verdict in enumerate(pass_verdicts):
+                leg_main, leg_mkt = _next_legs(pass_num, verdict)
+                sym = verdict.order.symbol
+                side = verdict.order.side
+                req_qty = float(verdict.adjusted_qty)
+                ref_px = float(verdict.order.reference_price)
+                is_rr = bool(verdict.order.is_risk_reducing)
+                cid = build_client_order_id(session_date, checkpoint, sym, side, leg=leg_main)
+                mkt_cid = build_client_order_id(session_date, checkpoint, sym, side, leg=leg_mkt)
+
+                if pass_num == 2 and (any_pass1_complete_failure or sym in failed_pass1_symbols):
+                    gate_err = f"{sym}: Pass-2 entry gated due to Pass-1 failure/under-fill"
+                    errors.append(gate_err)
+                    self._log_order_failure(
+                        symbol=sym,
+                        side=side,
                         client_order_id=cid,
-                        symbol=verdict.order.symbol,
-                        side=verdict.order.side,
+                        status="skipped_pass1_gate",
+                        requested_qty=req_qty,
+                        filled_qty=0.0,
+                        is_risk_reducing=False,
+                        error=gate_err,
+                        event="alpaca_order_gated_pass1_failure",
+                    )
+                    gate_now = self._now()
+                    self.db.upsert_live_order(
+                        client_order_id=cid,
+                        run_id=run_id,
+                        symbol=sym,
+                        side=side.value,
                         order_type="limit",
-                        requested_qty=verdict.adjusted_qty,
-                        reference_price=verdict.order.reference_price,
+                        qty=req_qty,
+                        status="skipped_pass1_gate",
+                        reference_price=ref_px,
+                        is_risk_reducing=False,
+                        error_message=gate_err,
+                        submitted_at=gate_now,
+                        updated_at=gate_now,
+                    )
+                    pass_results[idx] = OrderExecutionRecord(
+                        client_order_id=cid,
+                        symbol=sym,
+                        side=side,
+                        order_type="limit",
+                        requested_qty=req_qty,
+                        reference_price=ref_px,
                         status="skipped_pass1_gate",
                         is_risk_reducing=False,
                         error=gate_err,
                     )
-                )
-                continue
+                    continue
 
-            blackout_now = self.resolve_blackout_state(
-                now_utc=self._now(),
-                observed_broker_symbols=observed_symbols,
-            )
-            if blackout_now.halted or verdict.order.symbol in blackout_now.frozen_symbols:
-                blk_err = (
-                    f"BLACKOUT_PERIOD halt active ({blackout_now.halt_reason}); all orders blocked"
-                    if blackout_now.halted
-                    else f"{verdict.order.symbol}: blocked by BLACKOUT_PERIOD compliance rail"
+                blackout_now = self.resolve_blackout_state(
+                    now_utc=self._now(),
+                    observed_broker_symbols=observed_symbols,
                 )
-                _record_blocked_blackout(verdict, cid, blk_err)
-                continue
+                if blackout_now.halted or sym in blackout_now.frozen_symbols:
+                    blk_err = (
+                        f"BLACKOUT_PERIOD halt active ({blackout_now.halt_reason}); all orders blocked"
+                        if blackout_now.halted
+                        else f"{sym}: blocked by BLACKOUT_PERIOD compliance rail"
+                    )
+                    rec_blk = _make_blocked_blackout_record(verdict, cid, blk_err)
+                    pass_results[idx] = rec_blk
+                    if pass_num == 1:
+                        failed_pass1_symbols.add(sym)
+                        any_pass1_complete_failure = True
+                    continue
 
-            try:
-                rec = self._execute_single_verdict(
-                    verdict,
-                    session_date=session_date,
-                    checkpoint=checkpoint,
+                try:
+                    db_order = self.db.get_live_order(cid)
+                    broker_order = self._fetch_order_by_client_id(cid)
+                    if broker_order is not None or (
+                        db_order is not None
+                        and db_order["status"]
+                        not in {"rejected", "error", "skipped_pass1_gate", "blocked_blackout"}
+                    ):
+                        adopted_rec = self._adopt_existing_order(
+                            cid=cid,
+                            mkt_cid=mkt_cid,
+                            verdict=verdict,
+                            run_id=run_id,
+                            db_order=db_order,
+                            broker_order=broker_order,
+                            session_close_utc=session_close_utc,
+                        )
+                        pass_results[idx] = adopted_rec
+                        _record_execution_failures(adopted_rec)
+                        fb_filled = 0.0
+                        lim_filled = adopted_rec.filled_qty
+                        if adopted_rec.fallback_to_market:
+                            fb_row = self.db.get_live_order(mkt_cid)
+                            fb_filled = float(fb_row["filled_qty"]) if fb_row is not None else 0.0
+                            lim_row = self.db.get_live_order(cid)
+                            lim_filled = (
+                                float(lim_row["filled_qty"])
+                                if lim_row is not None
+                                else max(0.0, adopted_rec.filled_qty - fb_filled)
+                            )
+                        _upsert_intent(
+                            cid=cid,
+                            mkt_cid=mkt_cid,
+                            verdict=verdict,
+                            pass_num=pass_num,
+                            state=(
+                                "completed"
+                                if adopted_rec.status == "filled"
+                                else adopted_rec.status
+                            ),
+                            limit_filled=lim_filled,
+                            fallback_filled=fb_filled,
+                            err=adopted_rec.error,
+                        )
+                        continue
+
+                    _upsert_intent(
+                        cid=cid,
+                        mkt_cid=mkt_cid,
+                        verdict=verdict,
+                        pass_num=pass_num,
+                        state="planned",
+                    )
+
+                    allowed_cutoff, cutoff_reason = self._check_rebalance_cutoff(
+                        self._now(), session_close_utc=session_close_utc
+                    )
+                    if not allowed_cutoff:
+                        cut_err = f"{sym}: {cutoff_reason}; skipping new order submission"
+                        now_cut = self._now()
+                        self.db.upsert_live_order(
+                            client_order_id=cid,
+                            run_id=run_id,
+                            symbol=sym,
+                            side=side.value,
+                            order_type="limit",
+                            qty=req_qty,
+                            status="canceled",
+                            filled_qty=0.0,
+                            reference_price=ref_px,
+                            is_risk_reducing=is_rr,
+                            error_message=cut_err,
+                            submitted_at=now_cut,
+                            updated_at=now_cut,
+                        )
+                        cut_rec = OrderExecutionRecord(
+                            client_order_id=cid,
+                            symbol=sym,
+                            side=side,
+                            order_type="limit",
+                            requested_qty=req_qty,
+                            filled_qty=0.0,
+                            reference_price=ref_px,
+                            status="canceled",
+                            is_risk_reducing=is_rr,
+                            error=cut_err,
+                        )
+                        pass_results[idx] = cut_rec
+                        _record_execution_failures(cut_rec)
+                        _upsert_intent(
+                            cid=cid,
+                            mkt_cid=mkt_cid,
+                            verdict=verdict,
+                            pass_num=pass_num,
+                            state="cutoff_blocked",
+                            err=cut_err,
+                        )
+                        continue
+
+                    release = self._release_blocking_stops_for_order(
+                        symbol=sym,
+                        side=side,
+                        req_qty=req_qty,
+                        is_risk_reducing=is_rr,
+                        pre_batch_positions=pre_batch_positions,
+                    )
+                    if not release.ok:
+                        if release.blocked_blackout:
+                            filled_blk = min(req_qty, release.stop_filled_qty)
+                            slip_blk = compute_slippage_bps(
+                                side, ref_px, release.stop_filled_avg_price
+                            )
+                            now_blk = self._now()
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                broker_order_id=release.filled_stop_broker_order_id,
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="limit",
+                                qty=req_qty,
+                                status="blocked_blackout",
+                                filled_qty=filled_blk,
+                                filled_avg_price=release.stop_filled_avg_price,
+                                reference_price=ref_px,
+                                realized_slippage_bps=slip_blk,
+                                is_risk_reducing=is_rr,
+                                error_message=release.error,
+                                submitted_at=now_blk,
+                                updated_at=now_blk,
+                            )
+                            rel_rec = OrderExecutionRecord(
+                                client_order_id=cid,
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=req_qty,
+                                filled_qty=filled_blk,
+                                filled_avg_price=release.stop_filled_avg_price,
+                                reference_price=ref_px,
+                                realized_slippage_bps=slip_blk,
+                                status="blocked_blackout",
+                                is_risk_reducing=is_rr,
+                                error=release.error,
+                            )
+                        elif release.opposite_stop_filled:
+                            now_opp = self._now()
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                broker_order_id=release.filled_stop_broker_order_id,
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="limit",
+                                qty=req_qty,
+                                status="canceled",
+                                filled_qty=0.0,
+                                reference_price=ref_px,
+                                is_risk_reducing=is_rr,
+                                error_message=release.error,
+                                submitted_at=now_opp,
+                                updated_at=now_opp,
+                            )
+                            rel_rec = OrderExecutionRecord(
+                                client_order_id=cid,
+                                broker_order_id=release.filled_stop_broker_order_id,
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=req_qty,
+                                filled_qty=0.0,
+                                reference_price=ref_px,
+                                status="canceled",
+                                is_risk_reducing=is_rr,
+                                error=release.error,
+                            )
+                        else:
+                            now_err = self._now()
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="limit",
+                                qty=req_qty,
+                                status="error",
+                                filled_qty=0.0,
+                                reference_price=ref_px,
+                                is_risk_reducing=is_rr,
+                                error_message=release.error,
+                                submitted_at=now_err,
+                                updated_at=now_err,
+                            )
+                            rel_rec = OrderExecutionRecord(
+                                client_order_id=cid,
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=req_qty,
+                                filled_qty=0.0,
+                                reference_price=ref_px,
+                                status="error",
+                                is_risk_reducing=is_rr,
+                                error=release.error,
+                            )
+                        pass_results[idx] = rel_rec
+                        _record_execution_failures(rel_rec)
+                        continue
+
+                    if release.adjusted_qty <= 1e-6:
+                        now_zero = self._now()
+                        if release.stop_filled_qty > 0.0:
+                            filled_via_stop = min(req_qty, release.stop_filled_qty)
+                            slip_stop = compute_slippage_bps(
+                                side, ref_px, release.stop_filled_avg_price
+                            )
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                broker_order_id=release.filled_stop_broker_order_id,
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="stop",
+                                qty=req_qty,
+                                status="filled",
+                                filled_qty=filled_via_stop,
+                                filled_avg_price=release.stop_filled_avg_price,
+                                reference_price=ref_px,
+                                realized_slippage_bps=slip_stop,
+                                is_risk_reducing=is_rr,
+                                submitted_at=now_zero,
+                                updated_at=now_zero,
+                            )
+                            stop_rec = OrderExecutionRecord(
+                                client_order_id=cid,
+                                broker_order_id=release.filled_stop_broker_order_id,
+                                symbol=sym,
+                                side=side,
+                                order_type="stop",
+                                requested_qty=req_qty,
+                                filled_qty=filled_via_stop,
+                                filled_avg_price=release.stop_filled_avg_price,
+                                reference_price=ref_px,
+                                realized_slippage_bps=slip_stop,
+                                status="filled",
+                                is_risk_reducing=is_rr,
+                            )
+                        else:
+                            no_pos_err = (
+                                f"{sym}: no reducible position remaining after blocking-stop release"
+                            )
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="limit",
+                                qty=req_qty,
+                                status="canceled",
+                                filled_qty=0.0,
+                                reference_price=ref_px,
+                                is_risk_reducing=is_rr,
+                                error_message=no_pos_err,
+                                submitted_at=now_zero,
+                                updated_at=now_zero,
+                            )
+                            stop_rec = OrderExecutionRecord(
+                                client_order_id=cid,
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=req_qty,
+                                filled_qty=0.0,
+                                reference_price=ref_px,
+                                status="canceled",
+                                is_risk_reducing=is_rr,
+                                error=no_pos_err,
+                            )
+                        pass_results[idx] = stop_rec
+                        _record_execution_failures(stop_rec)
+                        continue
+
+                    if release.canceled_stop_ids:
+                        blackout_post_rel = self.resolve_blackout_state(
+                            now_utc=self._now(),
+                            observed_broker_symbols=(sym,),
+                        )
+                        if blackout_post_rel.halted or sym in blackout_post_rel.frozen_symbols:
+                            blk_err = (
+                                f"{sym}: BLACKOUT_PERIOD activated during blocking-stop release "
+                                f"({blackout_post_rel.halt_reason or 'frozen'}); aborting submit"
+                            )
+                            filled_blk = min(req_qty, release.stop_filled_qty)
+                            slip_blk = compute_slippage_bps(
+                                side, ref_px, release.stop_filled_avg_price
+                            )
+                            now_blk = self._now()
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                broker_order_id=release.filled_stop_broker_order_id,
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="limit",
+                                qty=req_qty,
+                                status="blocked_blackout",
+                                filled_qty=filled_blk,
+                                filled_avg_price=release.stop_filled_avg_price,
+                                reference_price=ref_px,
+                                realized_slippage_bps=slip_blk,
+                                is_risk_reducing=is_rr,
+                                error_message=blk_err,
+                                submitted_at=now_blk,
+                                updated_at=now_blk,
+                            )
+                            post_blk_rec = OrderExecutionRecord(
+                                client_order_id=cid,
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=req_qty,
+                                filled_qty=filled_blk,
+                                filled_avg_price=release.stop_filled_avg_price,
+                                reference_price=ref_px,
+                                realized_slippage_bps=slip_blk,
+                                status="blocked_blackout",
+                                is_risk_reducing=is_rr,
+                                error=blk_err,
+                            )
+                            pass_results[idx] = post_blk_rec
+                            _record_execution_failures(post_blk_rec)
+                            continue
+
+                    submit_qty = release.adjusted_qty
+                    limit_px = self._compute_limit_price(sym, side, ref_px)
+                    limit_req = LimitOrderRequest(
+                        symbol=sym,
+                        qty=submit_qty,
+                        side=_to_alpaca_side(side),
+                        time_in_force=TimeInForce.DAY,
+                        limit_price=limit_px,
+                        client_order_id=cid,
+                    )
+                    submitted = self._call_with_retry(
+                        functools.partial(self.trading_client.submit_order, limit_req)
+                    )
+                    b_id, status, f_qty, f_px, slip = self._persist_broker_order(
+                        submitted,
+                        client_order_id=cid,
+                        run_id=run_id,
+                        symbol=sym,
+                        side=side,
+                        order_type="limit",
+                        qty=submit_qty,
+                        reference_price=ref_px,
+                        is_risk_reducing=is_rr,
+                        limit_price=limit_px,
+                    )
+                    _upsert_intent(
+                        cid=cid,
+                        mkt_cid=mkt_cid,
+                        verdict=verdict,
+                        pass_num=pass_num,
+                        state="filled" if status == "filled" else "open_limit",
+                        limit_filled=f_qty,
+                    )
+                    pending.append(
+                        {
+                            "idx": idx,
+                            "verdict": verdict,
+                            "symbol": sym,
+                            "side": side,
+                            "req_qty": req_qty,
+                            "submit_qty": submit_qty,
+                            "ref_px": ref_px,
+                            "is_rr": is_rr,
+                            "cid": cid,
+                            "mkt_cid": mkt_cid,
+                            "limit_px": limit_px,
+                            "release": release,
+                            "b_id": b_id,
+                            "status": status,
+                            "f_qty": f_qty,
+                            "f_px": f_px,
+                            "slip": slip,
+                            "limit_order": submitted,
+                            "_poll_active": status not in _TERMINAL_ORDER_STATUSES,
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate per-order SDK/network exceptions
+                    exc_rec = _handle_exception(verdict, cid, exc)
+                    pass_results[idx] = exc_rec
+
+            # Stage B: Shared-deadline concurrent poll of all open limits
+            limit_poll_items = [e for e in pending if e["_poll_active"]]
+
+            def _on_limit_update(entry: dict[str, Any], latest: Any) -> None:
+                b_id, st, f_qty, f_px, slip = self._persist_broker_order(
+                    latest,
+                    client_order_id=entry["cid"],
                     run_id=run_id,
-                    leg_main=leg_main,
-                    leg_mkt=leg_mkt,
+                    symbol=entry["symbol"],
+                    side=entry["side"],
+                    order_type="limit",
+                    qty=entry["submit_qty"],
+                    reference_price=entry["ref_px"],
+                    is_risk_reducing=entry["is_rr"],
+                    limit_price=entry["limit_px"],
                 )
-                records.append(rec)
-                _record_execution_failures(rec)
-            except Exception as exc:  # noqa: BLE001 - isolate per-order SDK/network exceptions
-                records.append(_handle_exception(verdict, cid, exc))
+                entry["b_id"] = b_id
+                entry["status"] = st
+                entry["f_qty"] = f_qty
+                entry["f_px"] = f_px
+                entry["slip"] = slip
+
+            def _on_limit_poll_err(entry: dict[str, Any], exc: Exception) -> None:
+                pass_results[entry["idx"]] = _handle_exception(entry["verdict"], entry["cid"], exc)
+                entry["aborted"] = True
+
+            self._poll_order_entries_batch(
+                limit_poll_items,
+                timeout_seconds=self.limit_timeout_seconds,
+                id_key="b_id",
+                cid_key="cid",
+                order_key="limit_order",
+                on_update=_on_limit_update,
+                on_error=_on_limit_poll_err,
+            )
+
+            # Separate completed limit fills from orders needing cancel/fallback
+            cancel_candidates: list[dict[str, Any]] = []
+            for entry in pending:
+                if entry.get("aborted"):
+                    continue
+                idx = entry["idx"]
+                if entry["status"] == "filled" or entry["f_qty"] >= entry["submit_qty"] - 1e-6:
+                    rec_lim = OrderExecutionRecord(
+                        client_order_id=entry["cid"],
+                        broker_order_id=entry["b_id"],
+                        symbol=entry["symbol"],
+                        side=entry["side"],
+                        order_type="limit",
+                        requested_qty=entry["submit_qty"],
+                        filled_qty=entry["f_qty"],
+                        filled_avg_price=entry["f_px"],
+                        reference_price=entry["ref_px"],
+                        limit_price=entry["limit_px"],
+                        realized_slippage_bps=entry["slip"],
+                        status=entry["status"],
+                        is_risk_reducing=entry["is_rr"],
+                    )
+                    rel: _StopReleaseResult = entry["release"]
+                    final_rec = self._finalize_release_record(
+                        entry["req_qty"],
+                        entry["side"],
+                        entry["ref_px"],
+                        rel.stop_filled_qty,
+                        rel.stop_filled_avg_price,
+                        rec_lim,
+                    )
+                    pass_results[idx] = final_rec
+                    _upsert_intent(
+                        cid=entry["cid"],
+                        mkt_cid=entry["mkt_cid"],
+                        verdict=entry["verdict"],
+                        pass_num=pass_num,
+                        state="completed",
+                        limit_filled=entry["f_qty"],
+                    )
+                    continue
+
+                # Mid-poll blackout check BEFORE canceling resting limit order
+                blackout_mid = self.resolve_blackout_state(
+                    now_utc=self._now(),
+                    observed_broker_symbols=(entry["symbol"],),
+                )
+                if blackout_mid.halted or entry["symbol"] in blackout_mid.frozen_symbols:
+                    mid_err = (
+                        f"{entry['symbol']}: BLACKOUT_PERIOD activated mid-poll "
+                        f"({blackout_mid.halt_reason or 'frozen'}); leaving resting order "
+                        f"{entry['cid']} untouched"
+                    )
+                    rec_mid = OrderExecutionRecord(
+                        client_order_id=entry["cid"],
+                        broker_order_id=entry["b_id"],
+                        symbol=entry["symbol"],
+                        side=entry["side"],
+                        order_type="limit",
+                        requested_qty=entry["submit_qty"],
+                        filled_qty=entry["f_qty"],
+                        filled_avg_price=entry["f_px"],
+                        reference_price=entry["ref_px"],
+                        limit_price=entry["limit_px"],
+                        realized_slippage_bps=entry["slip"],
+                        status="blocked_blackout",
+                        is_risk_reducing=entry["is_rr"],
+                        error=mid_err,
+                    )
+                    rel = entry["release"]
+                    final_mid = self._finalize_release_record(
+                        entry["req_qty"],
+                        entry["side"],
+                        entry["ref_px"],
+                        rel.stop_filled_qty,
+                        rel.stop_filled_avg_price,
+                        rec_mid,
+                    )
+                    pass_results[idx] = final_mid
+                    _record_execution_failures(final_mid)
+                    continue
+
+                if entry["status"] in _OPEN_ORDER_STATUSES and entry["b_id"] is not None:
+                    try:
+                        self.trading_client.cancel_order_by_id(entry["b_id"])
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "alpaca_limit_cancel_error",
+                            symbol=entry["symbol"],
+                            broker_order_id=entry["b_id"],
+                            error=str(exc),
+                        )
+                    entry["_poll_active"] = True
+                    cancel_candidates.append(entry)
+                else:
+                    entry["_poll_active"] = False
+                    cancel_candidates.append(entry)
+
+            # Stage C: Batch poll cancel acknowledgments against single shared timeout
+            cancel_ack_timeout = min(10.0, max(self.poll_interval_seconds * 3.0, 1.0))
+            self._poll_order_entries_batch(
+                [e for e in cancel_candidates if e["_poll_active"]],
+                timeout_seconds=cancel_ack_timeout,
+                id_key="b_id",
+                cid_key="cid",
+                order_key="limit_order",
+                on_update=_on_limit_update,
+                on_error=_on_limit_poll_err,
+            )
+
+            fallback_queue: list[dict[str, Any]] = []
+            for entry in cancel_candidates:
+                if entry.get("aborted"):
+                    continue
+                idx = entry["idx"]
+                sym = entry["symbol"]
+                side = entry["side"]
+                sub_qty = entry["submit_qty"]
+                req_qty = entry["req_qty"]
+                ref_px = entry["ref_px"]
+                is_rr = entry["is_rr"]
+                f_qty = entry["f_qty"]
+                f_px = entry["f_px"]
+                slip = entry["slip"]
+                limit_px = entry["limit_px"]
+                st = entry["status"]
+                b_id = entry["b_id"]
+                cid = entry["cid"]
+                mkt_cid = entry["mkt_cid"]
+                rel = entry["release"]
+
+                remaining_qty = round(max(0.0, sub_qty - f_qty), 6)
+                if remaining_qty <= 1e-6 or st == "filled":
+                    rec_fill = OrderExecutionRecord(
+                        client_order_id=cid,
+                        broker_order_id=b_id,
+                        symbol=sym,
+                        side=side,
+                        order_type="limit",
+                        requested_qty=sub_qty,
+                        filled_qty=f_qty,
+                        filled_avg_price=f_px,
+                        reference_price=ref_px,
+                        limit_price=limit_px,
+                        realized_slippage_bps=slip,
+                        status=st,
+                        is_risk_reducing=is_rr,
+                    )
+                    final_rec = self._finalize_release_record(
+                        req_qty,
+                        side,
+                        ref_px,
+                        rel.stop_filled_qty,
+                        rel.stop_filled_avg_price,
+                        rec_fill,
+                    )
+                    pass_results[idx] = final_rec
+                    _upsert_intent(
+                        cid=cid,
+                        mkt_cid=mkt_cid,
+                        verdict=entry["verdict"],
+                        pass_num=pass_num,
+                        state="completed",
+                        limit_filled=f_qty,
+                    )
+                    continue
+
+                if st not in _MARKET_FALLBACK_SUBMITTABLE_STATUSES:
+                    err_msg = (
+                        f"{sym}: limit order {cid} ended in {st} at market close; "
+                        "skipping market fallback to prevent overnight DAY queue"
+                        if st == "done_for_day"
+                        else (
+                            f"{sym}: order {cid} {st} by broker"
+                            if st in {"rejected", "suspended", "replaced"}
+                            else (
+                                f"{sym}: limit order {cid} remained non-terminal ({st}) after "
+                                "cancel timeout; skipping market fallback to prevent double-fill"
+                            )
+                        )
+                    )
+                    now_nt = self._now()
+                    self.db.upsert_live_order(
+                        client_order_id=cid,
+                        broker_order_id=b_id,
+                        run_id=run_id,
+                        symbol=sym,
+                        side=side.value,
+                        order_type="limit",
+                        qty=sub_qty,
+                        limit_price=limit_px,
+                        status=st,
+                        filled_qty=f_qty,
+                        filled_avg_price=f_px,
+                        reference_price=ref_px,
+                        realized_slippage_bps=slip,
+                        is_risk_reducing=is_rr,
+                        error_message=err_msg,
+                        submitted_at=now_nt,
+                        updated_at=now_nt,
+                    )
+                    if st not in {"rejected", "suspended", "replaced", "done_for_day"}:
+                        logger.warning(
+                            "alpaca_cancel_ack_timeout_skipping_fallback",
+                            symbol=sym,
+                            client_order_id=cid,
+                            status=st,
+                        )
+                    rec_nt = OrderExecutionRecord(
+                        client_order_id=cid,
+                        broker_order_id=b_id,
+                        symbol=sym,
+                        side=side,
+                        order_type="limit",
+                        requested_qty=sub_qty,
+                        filled_qty=f_qty,
+                        filled_avg_price=f_px,
+                        reference_price=ref_px,
+                        limit_price=limit_px,
+                        realized_slippage_bps=slip,
+                        status=st,
+                        is_risk_reducing=is_rr,
+                        error=err_msg,
+                    )
+                    final_nt = self._finalize_release_record(
+                        req_qty,
+                        side,
+                        ref_px,
+                        rel.stop_filled_qty,
+                        rel.stop_filled_avg_price,
+                        rec_nt,
+                    )
+                    pass_results[idx] = final_nt
+                    _record_execution_failures(final_nt)
+                    _upsert_intent(
+                        cid=cid,
+                        mkt_cid=mkt_cid,
+                        verdict=entry["verdict"],
+                        pass_num=pass_num,
+                        state=st,
+                        limit_filled=f_qty,
+                        err=err_msg,
+                    )
+                    continue
+
+                _upsert_intent(
+                    cid=cid,
+                    mkt_cid=mkt_cid,
+                    verdict=entry["verdict"],
+                    pass_num=pass_num,
+                    state="canceled_awaiting_fallback",
+                    limit_filled=f_qty,
+                )
+                entry["remaining_qty"] = remaining_qty
+                fallback_queue.append(entry)
+
+            # Stage D: Cutoff + final blackout check + submit & batch poll market fallbacks
+            mkt_poll_items: list[dict[str, Any]] = []
+            for entry in fallback_queue:
+                idx = entry["idx"]
+                sym = entry["symbol"]
+                side = entry["side"]
+                sub_qty = entry["submit_qty"]
+                req_qty = entry["req_qty"]
+                ref_px = entry["ref_px"]
+                is_rr = entry["is_rr"]
+                f_qty = entry["f_qty"]
+                f_px = entry["f_px"]
+                limit_px = entry["limit_px"]
+                cid = entry["cid"]
+                mkt_cid = entry["mkt_cid"]
+                rel = entry["release"]
+                remaining_qty = entry["remaining_qty"]
+
+                try:
+                    existing_mkt_broker = self._fetch_order_by_client_id(mkt_cid)
+                    existing_mkt_db = self.db.get_live_order(mkt_cid)
+                    if existing_mkt_broker is not None:
+                        mkt_order = existing_mkt_broker
+                    elif existing_mkt_db is not None and existing_mkt_db["status"] not in {
+                        "rejected",
+                        "error",
+                        "blocked_blackout",
+                    }:
+                        m_qty = float(existing_mkt_db["filled_qty"])
+                        m_px = existing_mkt_db["filled_avg_price"]
+                        agg_px = _weighted_fill_price(f_qty, f_px, m_qty, m_px)
+                        agg_qty = f_qty + m_qty
+                        m_status = str(existing_mkt_db["status"])
+                        existing_m_err: str | None = (
+                            str(existing_mkt_db["error_message"]).strip()
+                            if existing_mkt_db.get("error_message")
+                            else None
+                        ) or None
+                        if m_status == "filled" or agg_qty >= sub_qty - 1e-6:
+                            existing_m_err = None
+                        elif (
+                            _is_order_terminal_failure(m_status, agg_qty, sub_qty)
+                            and existing_m_err is None
+                        ):
+                            existing_m_err = (
+                                f"{sym}: fallback market order {mkt_cid} {m_status} (filled={m_qty:.4f})"
+                            )
+                        rec_ad = OrderExecutionRecord(
+                            client_order_id=cid,
+                            broker_order_id=entry["b_id"],
+                            symbol=sym,
+                            side=side,
+                            order_type="market",
+                            requested_qty=sub_qty,
+                            filled_qty=agg_qty,
+                            filled_avg_price=agg_px,
+                            reference_price=ref_px,
+                            limit_price=limit_px,
+                            realized_slippage_bps=compute_slippage_bps(side, ref_px, agg_px),
+                            status=m_status,
+                            is_risk_reducing=is_rr,
+                            adopted_existing=True,
+                            fallback_to_market=True,
+                            fallback_client_order_id=mkt_cid,
+                            error=existing_m_err,
+                        )
+                        final_ad = self._finalize_release_record(
+                            req_qty,
+                            side,
+                            ref_px,
+                            rel.stop_filled_qty,
+                            rel.stop_filled_avg_price,
+                            rec_ad,
+                        )
+                        pass_results[idx] = final_ad
+                        _record_execution_failures(final_ad)
+                        continue
+                    else:
+                        blackout_pre_mkt = self.resolve_blackout_state(
+                            now_utc=self._now(),
+                            observed_broker_symbols=(sym,),
+                        )
+                        if blackout_pre_mkt.halted or sym in blackout_pre_mkt.frozen_symbols:
+                            mkt_blk_err = (
+                                f"{sym}: BLACKOUT_PERIOD active before market fallback "
+                                f"({blackout_pre_mkt.halt_reason or 'frozen'}); skipping market submit"
+                            )
+                            rec_mblk = OrderExecutionRecord(
+                                client_order_id=cid,
+                                broker_order_id=entry["b_id"],
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=sub_qty,
+                                filled_qty=f_qty,
+                                filled_avg_price=f_px,
+                                reference_price=ref_px,
+                                limit_price=limit_px,
+                                realized_slippage_bps=entry["slip"],
+                                status="blocked_blackout",
+                                is_risk_reducing=is_rr,
+                                error=mkt_blk_err,
+                            )
+                            final_mblk = self._finalize_release_record(
+                                req_qty,
+                                side,
+                                ref_px,
+                                rel.stop_filled_qty,
+                                rel.stop_filled_avg_price,
+                                rec_mblk,
+                            )
+                            pass_results[idx] = final_mblk
+                            _record_execution_failures(final_mblk)
+                            continue
+
+                        allowed_cutoff, cutoff_reason = self._check_rebalance_cutoff(
+                            self._now(), session_close_utc=session_close_utc
+                        )
+                        if not allowed_cutoff:
+                            cut_err = (
+                                f"{sym}: {cutoff_reason} before market fallback; "
+                                "skipping market submit to prevent overnight DAY queue"
+                            )
+                            now_cut = self._now()
+                            self.db.upsert_live_order(
+                                client_order_id=cid,
+                                broker_order_id=entry["b_id"],
+                                run_id=run_id,
+                                symbol=sym,
+                                side=side.value,
+                                order_type="limit",
+                                qty=sub_qty,
+                                limit_price=limit_px,
+                                status=entry["status"],
+                                filled_qty=f_qty,
+                                filled_avg_price=f_px,
+                                reference_price=ref_px,
+                                realized_slippage_bps=entry["slip"],
+                                is_risk_reducing=is_rr,
+                                error_message=cut_err,
+                                submitted_at=now_cut,
+                                updated_at=now_cut,
+                            )
+                            rec_mcut = OrderExecutionRecord(
+                                client_order_id=cid,
+                                broker_order_id=entry["b_id"],
+                                symbol=sym,
+                                side=side,
+                                order_type="limit",
+                                requested_qty=sub_qty,
+                                filled_qty=f_qty,
+                                filled_avg_price=f_px,
+                                reference_price=ref_px,
+                                limit_price=limit_px,
+                                realized_slippage_bps=entry["slip"],
+                                status=entry["status"],
+                                is_risk_reducing=is_rr,
+                                error=cut_err,
+                            )
+                            final_mcut = self._finalize_release_record(
+                                req_qty,
+                                side,
+                                ref_px,
+                                rel.stop_filled_qty,
+                                rel.stop_filled_avg_price,
+                                rec_mcut,
+                            )
+                            pass_results[idx] = final_mcut
+                            _record_execution_failures(final_mcut)
+                            continue
+
+                        mkt_req = MarketOrderRequest(
+                            symbol=sym,
+                            qty=remaining_qty,
+                            side=_to_alpaca_side(side),
+                            time_in_force=TimeInForce.DAY,
+                            client_order_id=mkt_cid,
+                        )
+                        mkt_order = self._call_with_retry(
+                            functools.partial(self.trading_client.submit_order, mkt_req)
+                        )
+
+                    m_bid, m_status, m_qty, m_px, _ = self._persist_broker_order(
+                        mkt_order,
+                        client_order_id=mkt_cid,
+                        run_id=run_id,
+                        symbol=sym,
+                        side=side,
+                        order_type="market",
+                        qty=remaining_qty,
+                        reference_price=ref_px,
+                        is_risk_reducing=is_rr,
+                    )
+                    entry["mkt_order"] = mkt_order
+                    entry["m_bid"] = m_bid
+                    entry["m_status"] = m_status
+                    entry["m_qty"] = m_qty
+                    entry["m_px"] = m_px
+                    entry["_poll_active"] = m_status not in _TERMINAL_ORDER_STATUSES
+                    mkt_poll_items.append(entry)
+                except Exception as exc:  # noqa: BLE001
+                    exc_rec = _handle_exception(entry["verdict"], cid, exc)
+                    pass_results[idx] = exc_rec
+
+            def _on_mkt_update(entry: dict[str, Any], latest: Any) -> None:
+                m_bid, m_status, m_qty, m_px, _ = self._persist_broker_order(
+                    latest,
+                    client_order_id=entry["mkt_cid"],
+                    run_id=run_id,
+                    symbol=entry["symbol"],
+                    side=entry["side"],
+                    order_type="market",
+                    qty=entry["remaining_qty"],
+                    reference_price=entry["ref_px"],
+                    is_risk_reducing=entry["is_rr"],
+                )
+                entry["m_bid"] = m_bid
+                entry["m_status"] = m_status
+                entry["m_qty"] = m_qty
+                entry["m_px"] = m_px
+
+            def _on_mkt_poll_err(entry: dict[str, Any], exc: Exception) -> None:
+                pass_results[entry["idx"]] = _handle_exception(entry["verdict"], entry["cid"], exc)
+                entry["aborted"] = True
+
+            self._poll_order_entries_batch(
+                [e for e in mkt_poll_items if e["_poll_active"]],
+                timeout_seconds=self.limit_timeout_seconds,
+                id_key="m_bid",
+                cid_key="mkt_cid",
+                order_key="mkt_order",
+                on_update=_on_mkt_update,
+                on_error=_on_mkt_poll_err,
+            )
+
+            for entry in mkt_poll_items:
+                if entry.get("aborted"):
+                    continue
+                idx = entry["idx"]
+                sym = entry["symbol"]
+                side = entry["side"]
+                sub_qty = entry["submit_qty"]
+                req_qty = entry["req_qty"]
+                ref_px = entry["ref_px"]
+                is_rr = entry["is_rr"]
+                f_qty = entry["f_qty"]
+                f_px = entry["f_px"]
+                limit_px = entry["limit_px"]
+                cid = entry["cid"]
+                mkt_cid = entry["mkt_cid"]
+                m_bid = entry["m_bid"]
+                m_status = entry["m_status"]
+                m_qty = entry["m_qty"]
+                m_px = entry["m_px"]
+                rel = entry["release"]
+
+                m_err: str | None = None
+                if _is_order_terminal_failure(m_status, m_qty, entry["remaining_qty"]):
+                    m_err = (
+                        f"{sym}: fallback market order {mkt_cid} {m_status} (filled={m_qty:.4f})"
+                    )
+                    self._persist_broker_order(
+                        entry["mkt_order"],
+                        client_order_id=mkt_cid,
+                        run_id=run_id,
+                        symbol=sym,
+                        side=side,
+                        order_type="market",
+                        qty=entry["remaining_qty"],
+                        reference_price=ref_px,
+                        is_risk_reducing=is_rr,
+                        error_message=m_err,
+                    )
+                agg_qty = f_qty + m_qty
+                agg_px = _weighted_fill_price(f_qty, f_px, m_qty, m_px)
+                rec_mkt = OrderExecutionRecord(
+                    client_order_id=cid,
+                    broker_order_id=m_bid or entry["b_id"],
+                    symbol=sym,
+                    side=side,
+                    order_type="market",
+                    requested_qty=sub_qty,
+                    filled_qty=agg_qty,
+                    filled_avg_price=agg_px,
+                    reference_price=ref_px,
+                    limit_price=limit_px,
+                    realized_slippage_bps=compute_slippage_bps(side, ref_px, agg_px),
+                    status=m_status,
+                    is_risk_reducing=is_rr,
+                    fallback_to_market=True,
+                    fallback_client_order_id=mkt_cid,
+                    error=m_err,
+                )
+                final_mkt = self._finalize_release_record(
+                    req_qty,
+                    side,
+                    ref_px,
+                    rel.stop_filled_qty,
+                    rel.stop_filled_avg_price,
+                    rec_mkt,
+                )
+                pass_results[idx] = final_mkt
+                _record_execution_failures(final_mkt)
+                _upsert_intent(
+                    cid=cid,
+                    mkt_cid=mkt_cid,
+                    verdict=entry["verdict"],
+                    pass_num=pass_num,
+                    state="completed" if m_status == "filled" else m_status,
+                    limit_filled=f_qty,
+                    fallback_filled=m_qty,
+                    err=m_err,
+                )
+
+            return [r for r in pass_results if r is not None]
+
+        # Pass 1: risk-reducing exits/trims
+        pass1_records = _execute_pass_batch(pass1, 1)
+        records.extend(pass1_records)
+        for rec in pass1_records:
+            if rec.status in {"rejected", "error", "blocked_blackout"} or rec.filled_qty <= 1e-6:
+                failed_pass1_symbols.add(rec.symbol)
+                any_pass1_complete_failure = True
+            elif rec.status != "filled" or rec.filled_qty < rec.requested_qty * 0.98 - 1e-6:
+                failed_pass1_symbols.add(rec.symbol)
+                any_pass1_complete_failure = True
+
+        # Pass 2: risk-increasing entries/adds (gated on Pass-1 health / proceeds)
+        pass2_records = _execute_pass_batch(pass2, 2)
+        records.extend(pass2_records)
 
         if errors:
             failed_syms = [
@@ -2142,6 +3200,7 @@ class AlpacaBroker:
         side: OrderSide,
         req_qty: float,
         is_risk_reducing: bool,
+        pre_batch_positions: Mapping[str, Mapping[str, float]] | None = None,
     ) -> _StopReleaseResult:
         """Cancel resting stop orders on ``symbol`` that would block submission on Alpaca.
 
@@ -2151,9 +3210,8 @@ class AlpacaBroker:
           2. Opposite-side resting stop conflicts with same-symbol adds (``potential wash
              trade detected`` / opposite-side stop exists).
 
-        Cancels only resting ``stop`` / ``stop_limit`` orders for ``symbol``, confirms terminal
-        state before returning, and adjusts ``adjusted_qty`` (or aborts Pass-2 adds) if a stop
-        races and fills during cancellation so we never double-sell into a naked short.
+        Unconditionally clamps risk-reducing orders against live broker position qty even
+        when all resting stops are already terminal/filled, eliminating the naked-short race.
         """
         open_orders = self._fetch_open_orders()
         same_side_stops: list[Any] = []
@@ -2176,6 +3234,57 @@ class AlpacaBroker:
                 opposite_side_stops.append(order)
 
         if not same_side_stops and not opposite_side_stops:
+            if is_risk_reducing:
+                live_positions = self.get_broker_positions()
+                has_db_pos = any(p["symbol"] == symbol for p in self.db.get_live_positions())
+                pre_had = pre_batch_positions is not None and symbol in pre_batch_positions
+                filled_stop = self._find_recent_filled_stop_order(symbol)
+                should_clamp = (
+                    (symbol in live_positions)
+                    or pre_had
+                    or has_db_pos
+                    or bool(live_positions)
+                    or (filled_stop is not None)
+                )
+                if should_clamp:
+                    live_pos = live_positions.get(symbol)
+                    held_rem = (
+                        (
+                            max(0.0, float(live_pos["qty"]))
+                            if side == OrderSide.sell
+                            else max(0.0, -float(live_pos["qty"]))
+                        )
+                        if live_pos is not None
+                        else 0.0
+                    )
+                    clamped_qty = round(min(req_qty, held_rem), 6)
+                    if clamped_qty < req_qty - 1e-6:
+                        prior_filled = round(max(0.0, req_qty - clamped_qty), 6)
+                        stop_px = (
+                            _opt_float(getattr(filled_stop, "filled_avg_price", None))
+                            if filled_stop is not None
+                            else None
+                        )
+                        stop_id = (
+                            str(getattr(filled_stop, "id", "")) or None
+                            if filled_stop is not None
+                            else None
+                        )
+                        logger.info(
+                            "alpaca_risk_reducing_clamped_to_live_position",
+                            symbol=symbol,
+                            side=side.value,
+                            requested_qty=req_qty,
+                            clamped_qty=clamped_qty,
+                            prior_filled=prior_filled,
+                        )
+                        return _StopReleaseResult(
+                            ok=True,
+                            adjusted_qty=clamped_qty,
+                            stop_filled_qty=prior_filled,
+                            stop_filled_avg_price=stop_px,
+                            filled_stop_broker_order_id=stop_id,
+                        )
             return _StopReleaseResult(ok=True, adjusted_qty=req_qty)
 
         stops_to_cancel: list[tuple[Any, bool]] = [(o, False) for o in opposite_side_stops]
@@ -2465,7 +3574,21 @@ class AlpacaBroker:
                 else:
                     _, frozen_sw_frac = self._split_hybrid_stop_quantities(signed_qty)
                     prev_frozen = existing_db_positions.get(sym)
-                    prev_frozen_px = _same_side_db_stop_price(prev_frozen, signed_qty)
+                    prev_frozen_fills = (
+                        _has_symbol_recent_fills(
+                            self.db,
+                            sym,
+                            str(prev_frozen["updated_at"]) if prev_frozen else None,
+                        )
+                        if prev_frozen is not None
+                        else False
+                    )
+                    prev_frozen_px = _same_side_db_stop_price(
+                        prev_frozen,
+                        signed_qty,
+                        broker_avg_entry=pos["avg_entry_price"],
+                        has_recent_fills=prev_frozen_fills,
+                    )
                     if prev_frozen_px is not None and (
                         (
                             prev_frozen is not None
@@ -2482,6 +3605,7 @@ class AlpacaBroker:
                     warnings.append(
                         f"{sym}: frozen by BLACKOUT_PERIOD; resting orders left untouched"
                     )
+                fr_whole_qty, fr_sw_qty = self._split_hybrid_stop_quantities(signed_qty)
                 live_pos_rows.append(
                     {
                         "symbol": sym,
@@ -2490,7 +3614,22 @@ class AlpacaBroker:
                         "market_price": pos["market_price"],
                         "unrealized_pnl": pos["unrealized_pnl"],
                         "stop_order_id": active_id or None,
+                        "broker_stop_order_id": (
+                            active_id
+                            if active_id and active_id != SOFTWARE_STOP_ORDER_ID
+                            else None
+                        ),
+                        "broker_stop_qty": (
+                            fr_whole_qty
+                            if active_id and active_id != SOFTWARE_STOP_ORDER_ID
+                            else 0.0
+                        ),
+                        "software_stop_qty": fr_sw_qty,
                         "stop_price": active_px,
+                        "stop_basis_qty": signed_qty if active_px is not None else None,
+                        "stop_basis_avg_entry": (
+                            pos["avg_entry_price"] if active_px is not None else None
+                        ),
                         "updated_at": now,
                     }
                 )
@@ -2501,6 +3640,30 @@ class AlpacaBroker:
             target_qty, tif = self._resolve_stop_qty_and_tif(sym, signed_qty, warnings)
             desired_px = desired_map.get(sym)
             existing_list = valid_stops_by_symbol.get(sym, [])
+            db_pos = existing_db_positions.get(sym)
+            has_recent_fills = (
+                _has_symbol_recent_fills(
+                    self.db,
+                    sym,
+                    str(db_pos["updated_at"]) if db_pos else None,
+                )
+                if db_pos is not None
+                else False
+            )
+            split_ratio = _detect_corporate_action_split_ratio(
+                db_pos,
+                signed_qty,
+                pos["avg_entry_price"],
+                has_recent_fills=has_recent_fills,
+            )
+            if split_ratio is not None:
+                logger.warning(
+                    "alpaca_corporate_action_split_detected",
+                    symbol=sym,
+                    split_ratio=split_ratio,
+                    broker_qty=signed_qty,
+                    broker_avg_entry=pos["avg_entry_price"],
+                )
 
             if target_qty <= 0.0 and software_frac_qty > 0.0:
                 for cand in existing_list:
@@ -2517,7 +3680,10 @@ class AlpacaBroker:
                                 f"{sym}: failed to confirm cancel of stray stop {cand_id}",
                             )
                 prev_db_stop = _same_side_db_stop_price(
-                    existing_db_positions.get(sym), signed_qty
+                    db_pos,
+                    signed_qty,
+                    broker_avg_entry=pos["avg_entry_price"],
+                    has_recent_fills=has_recent_fills,
                 )
                 if desired_px is not None and desired_px > 0.0:
                     if prev_db_stop is not None:
@@ -2542,7 +3708,12 @@ class AlpacaBroker:
                         "market_price": pos["market_price"],
                         "unrealized_pnl": pos["unrealized_pnl"],
                         "stop_order_id": SOFTWARE_STOP_ORDER_ID,
+                        "broker_stop_order_id": None,
+                        "broker_stop_qty": 0.0,
+                        "software_stop_qty": software_frac_qty,
                         "stop_price": rounded_sw_stop,
+                        "stop_basis_qty": signed_qty,
+                        "stop_basis_avg_entry": pos["avg_entry_price"],
                         "updated_at": now,
                     }
                 )
@@ -2563,7 +3734,12 @@ class AlpacaBroker:
                         "market_price": pos["market_price"],
                         "unrealized_pnl": pos["unrealized_pnl"],
                         "stop_order_id": None,
+                        "broker_stop_order_id": None,
+                        "broker_stop_qty": 0.0,
+                        "software_stop_qty": 0.0,
                         "stop_price": None,
+                        "stop_basis_qty": None,
+                        "stop_basis_avg_entry": None,
                         "updated_at": now,
                     }
                 )
@@ -2618,9 +3794,76 @@ class AlpacaBroker:
                                         f"{sym}: failed to confirm cancel of duplicate stop {cand_id}",
                                     )
 
+            prev_db_stop = _same_side_db_stop_price(
+                db_pos,
+                signed_qty,
+                broker_avg_entry=pos["avg_entry_price"],
+                has_recent_fills=has_recent_fills,
+            )
+            if desired_px is None:
+                ref = pos["market_price"] if pos["market_price"] > 0 else pos["avg_entry_price"]
+                raw_stop_cand = ref * (0.90 if is_long else 1.10)
+            else:
+                raw_stop_cand = desired_px
+            if prev_db_stop is not None:
+                raw_stop_cand = (
+                    max(prev_db_stop, raw_stop_cand)
+                    if is_long
+                    else min(prev_db_stop, raw_stop_cand)
+                )
+            rounded_stop_cand = max(0.01, round(raw_stop_cand, 2))
+            leg_tag_cand = hashlib.sha1(
+                f"{run_id}:{rounded_stop_cand:.2f}:{target_qty:.6f}".encode()
+            ).hexdigest()[:6]
+
+            # Attempt atomic replace_order_by_id when tightening 1 existing same-qty stop
+            replaced_order: Any | None = None
+            replaced_cid: str | None = None
+            if (
+                matched_order is None
+                and len(existing_list) == 1
+                and abs(_open_order_remaining_qty(existing_list[0]) - target_qty) <= 1e-6
+                and hasattr(self.trading_client, "replace_order_by_id")
+            ):
+                rep_target_id = str(getattr(existing_list[0], "id", ""))
+                if rep_target_id:
+                    rep_cid = build_client_order_id(
+                        session_date,
+                        "stop",
+                        sym,
+                        protective_side,
+                        leg=f"stp{leg_tag_cand}",
+                    )
+                    if abs(target_qty - round(target_qty)) < 1e-6:
+                        try:
+                            req_qty_rep = int(round(target_qty))
+                            replaced_order = self._call_with_retry(
+                                functools.partial(
+                                    self.trading_client.replace_order_by_id,
+                                    rep_target_id,
+                                    ReplaceOrderRequest(
+                                        qty=req_qty_rep,
+                                        stop_price=rounded_stop_cand,
+                                        client_order_id=rep_cid,
+                                    ),
+                                )
+                            )
+                            replaced_cid = rep_cid
+                        except Exception as exc:  # noqa: BLE001 - fall back cleanly to cancel + submit
+                            logger.debug(
+                                "alpaca_stop_replace_fallback",
+                                symbol=sym,
+                                order_id=rep_target_id,
+                                error=str(exc),
+                            )
+                            replaced_order = None
+                            replaced_cid = None
+
             # Cancel any existing stop orders that didn't qualify (confirm terminal first!)
             for cand in existing_list:
                 if matched_order is not None and cand is matched_order:
+                    continue
+                if replaced_order is not None and cand is existing_list[0]:
                     continue
                 cand_id = str(getattr(cand, "id", ""))
                 if not cand_id or cand_id in canceled_stale:
@@ -2642,6 +3885,29 @@ class AlpacaBroker:
                 active_stop_id = str(getattr(matched_order, "id", ""))
                 active_stop_px = _opt_float(getattr(matched_order, "stop_price", None))
                 kept_stops[sym] = active_stop_id
+            elif replaced_order is not None and replaced_cid is not None:
+                active_stop_id = str(getattr(replaced_order, "id", ""))
+                active_stop_px = _opt_float(getattr(replaced_order, "stop_price", rounded_stop_cand))
+                ref_px = (
+                    pos["market_price"]
+                    if pos["market_price"] > 0
+                    else pos["avg_entry_price"]
+                ) or rounded_stop_cand
+                stop_bid, stop_status, _, _, _ = self._persist_broker_order(
+                    replaced_order,
+                    client_order_id=replaced_cid,
+                    run_id=run_id,
+                    symbol=sym,
+                    side=protective_side,
+                    order_type="stop",
+                    qty=target_qty,
+                    reference_price=ref_px,
+                    is_risk_reducing=True,
+                    stop_price=rounded_stop_cand,
+                )
+                active_stop_id = stop_bid or active_stop_id
+                if active_stop_id:
+                    submitted_stops[sym] = active_stop_id
             elif sym in cancel_failed_symbols:
                 # Stale/wrong-side stop did not confirm cancel; skip replacement to prevent collision
                 pass
@@ -2654,9 +3920,6 @@ class AlpacaBroker:
                     )
                 else:
                     raw_stop = desired_px
-                prev_db_stop = _same_side_db_stop_price(
-                    existing_db_positions.get(sym), signed_qty
-                )
                 if prev_db_stop is not None:
                     raw_stop = (
                         max(prev_db_stop, raw_stop) if is_long else min(prev_db_stop, raw_stop)
@@ -2705,7 +3968,9 @@ class AlpacaBroker:
                                 stop_price=rounded_stop,
                                 client_order_id=chosen_stop_cid,
                             )
-                            sub_stop = self.trading_client.submit_order(stop_req)
+                            sub_stop = self._call_with_retry(
+                                functools.partial(self.trading_client.submit_order, stop_req)
+                            )
                         active_stop_id = str(getattr(sub_stop, "id", ""))
                         active_stop_px = _opt_float(getattr(sub_stop, "stop_price", rounded_stop))
                         ref_px = (
@@ -2797,9 +4062,6 @@ class AlpacaBroker:
                 stop_candidates: list[float] = []
                 if desired_px is not None and math.isfinite(desired_px) and desired_px > 0.0:
                     stop_candidates.append(float(desired_px))
-                prev_db_stop = _same_side_db_stop_price(
-                    existing_db_positions.get(sym), signed_qty
-                )
                 if prev_db_stop is not None:
                     stop_candidates.append(prev_db_stop)
                 if stop_candidates:
@@ -2824,12 +4086,19 @@ class AlpacaBroker:
                     "market_price": pos["market_price"],
                     "unrealized_pnl": pos["unrealized_pnl"],
                     "stop_order_id": active_stop_id,
+                    "broker_stop_order_id": active_stop_id,
+                    "broker_stop_qty": target_qty if active_stop_id else 0.0,
+                    "software_stop_qty": software_frac_qty,
                     "stop_price": persisted_stop_px,
+                    "stop_basis_qty": signed_qty if persisted_stop_px is not None else None,
+                    "stop_basis_avg_entry": (
+                        pos["avg_entry_price"] if persisted_stop_px is not None else None
+                    ),
                     "updated_at": now,
                 }
             )
 
-        self.db.replace_live_positions(live_pos_rows)
+        self.db.replace_live_positions(live_pos_rows, skip_if_unchanged=True)
         if errors:
             logger.error(
                 "alpaca_stop_sync_failed",
@@ -2890,8 +4159,10 @@ class AlpacaBroker:
             }
         )
 
-        # 1. Diff positions between SQLite and broker ground truth
+        # 1. Diff positions between SQLite and broker ground truth (including split detection)
         position_diffs: list[dict[str, Any]] = []
+        split_adjusted_symbols: list[str] = []
+        split_ratios_by_sym: dict[str, float] = {}
         all_syms = sorted(set(broker_positions) | set(db_positions))
         for sym in all_syms:
             b_pos = broker_positions.get(sym)
@@ -2905,14 +4176,34 @@ class AlpacaBroker:
                     {"symbol": sym, "kind": "opened_on_broker", "db_qty": 0.0, "broker_qty": b_pos["qty"]}
                 )
             elif b_pos is not None and d_pos is not None and abs(b_pos["qty"] - d_pos["qty"]) > 1e-6:
-                position_diffs.append(
-                    {
-                        "symbol": sym,
-                        "kind": "qty_mismatch",
-                        "db_qty": d_pos["qty"],
-                        "broker_qty": b_pos["qty"],
-                    }
+                has_fills = _has_symbol_recent_fills(self.db, sym, str(d_pos.get("updated_at") or ""))
+                split_ratio = _detect_corporate_action_split_ratio(
+                    d_pos,
+                    b_pos["qty"],
+                    b_pos["avg_entry_price"],
+                    has_recent_fills=has_fills,
                 )
+                if split_ratio is not None:
+                    split_adjusted_symbols.append(sym)
+                    split_ratios_by_sym[sym] = split_ratio
+                    position_diffs.append(
+                        {
+                            "symbol": sym,
+                            "kind": "corporate_action_split",
+                            "split_ratio": round(split_ratio, 6),
+                            "db_qty": d_pos["qty"],
+                            "broker_qty": b_pos["qty"],
+                        }
+                    )
+                else:
+                    position_diffs.append(
+                        {
+                            "symbol": sym,
+                            "kind": "qty_mismatch",
+                            "db_qty": d_pos["qty"],
+                            "broker_qty": b_pos["qty"],
+                        }
+                    )
 
         # 2. Update any open live_orders statuses from broker
         updated_orders: list[str] = []
@@ -2949,11 +4240,17 @@ class AlpacaBroker:
                     and otype.lower() != "stop"
                     and new_fqty < req_qty - 1e-6
                 ):
-                    paired_mkt_cid: str | None = None
-                    if ":p1m" in cid:
-                        paired_mkt_cid = cid.replace(":p1m", ":p1k", 1)
-                    elif ":p2m" in cid:
-                        paired_mkt_cid = cid.replace(":p2m", ":p2k", 1)
+                    intent = self.db.get_execution_intent_by_limit_cid(cid)
+                    paired_mkt_cid: str | None = (
+                        str(intent["fallback_client_order_id"])
+                        if intent is not None and intent.get("fallback_client_order_id")
+                        else None
+                    )
+                    if paired_mkt_cid is None:
+                        if ":p1m" in cid:
+                            paired_mkt_cid = cid.replace(":p1m", ":p1k", 1)
+                        elif ":p2m" in cid:
+                            paired_mkt_cid = cid.replace(":p2m", ":p2k", 1)
                     paired_mkt = (
                         self.db.get_live_order(paired_mkt_cid)
                         if paired_mkt_cid is not None
@@ -3018,12 +4315,26 @@ class AlpacaBroker:
         resting_stops: dict[str, Any] = {}
         for sym, pos in sorted(broker_positions.items()):
             target_qty, software_frac_qty = self._split_hybrid_stop_quantities(pos["qty"])
+            d_pos = db_positions.get(sym)
+            has_fills = (
+                _has_symbol_recent_fills(self.db, sym, str(d_pos.get("updated_at") or ""))
+                if d_pos is not None
+                else False
+            )
             if target_qty <= 0.0 and software_frac_qty > 0.0:
                 sym_stops = same_side_stops.get(sym, [])
                 if sym_stops:
                     undersized_stop_symbols.append(sym)
                     resting_stops[sym] = sym_stops[0]
-                if _same_side_db_stop_price(db_positions.get(sym), pos["qty"]) is None:
+                if (
+                    _same_side_db_stop_price(
+                        d_pos,
+                        pos["qty"],
+                        broker_avg_entry=pos["avg_entry_price"],
+                        has_recent_fills=has_fills,
+                    )
+                    is None
+                ):
                     missing_stop_symbols.append(sym)
                 continue
             if target_qty <= 0.0:
@@ -3089,8 +4400,17 @@ class AlpacaBroker:
                     repair_stops[sym] = existing_stop_px
                     continue
                 pos = broker_positions[sym]
+                d_pos = db_positions.get(sym)
+                has_fills = (
+                    _has_symbol_recent_fills(self.db, sym, str(d_pos.get("updated_at") or ""))
+                    if d_pos is not None
+                    else False
+                )
                 same_side_prev_px = _same_side_db_stop_price(
-                    db_positions.get(sym), pos["qty"]
+                    d_pos,
+                    pos["qty"],
+                    broker_avg_entry=pos["avg_entry_price"],
+                    has_recent_fills=has_fills,
                 )
                 if same_side_prev_px is not None:
                     repair_stops[sym] = same_side_prev_px
@@ -3110,15 +4430,29 @@ class AlpacaBroker:
         if stop_sync_result is None:
             live_pos_rows = []
             for sym, pos in sorted(broker_positions.items()):
+                target_qty, software_frac_qty = self._split_hybrid_stop_quantities(pos["qty"])
+                d_pos = db_positions.get(sym)
+                has_fills = (
+                    _has_symbol_recent_fills(self.db, sym, str(d_pos.get("updated_at") or ""))
+                    if d_pos is not None
+                    else False
+                )
                 row_stop_id: str | None = None
                 row_stop_px: float | None = None
+                row_broker_stop_id: str | None = None
+                row_broker_stop_qty: float = 0.0
                 if sym in resting_stops:
                     row_stop_id = str(getattr(resting_stops[sym], "id", "")) or None
                     row_stop_px = _opt_float(getattr(resting_stops[sym], "stop_price", None))
+                    row_broker_stop_id = row_stop_id
+                    row_broker_stop_qty = target_qty if row_broker_stop_id else 0.0
                 else:
-                    target_qty, software_frac_qty = self._split_hybrid_stop_quantities(pos["qty"])
-                    d_pos = db_positions.get(sym)
-                    same_side_px = _same_side_db_stop_price(d_pos, pos["qty"])
+                    same_side_px = _same_side_db_stop_price(
+                        d_pos,
+                        pos["qty"],
+                        broker_avg_entry=pos["avg_entry_price"],
+                        has_recent_fills=has_fills,
+                    )
                     is_frozen = blackout.halted or sym in blackout.frozen_symbols
                     if same_side_px is not None and (
                         (not is_frozen and target_qty <= 0.0 and software_frac_qty > 0.0)
@@ -3143,11 +4477,18 @@ class AlpacaBroker:
                         "market_price": pos["market_price"],
                         "unrealized_pnl": pos["unrealized_pnl"],
                         "stop_order_id": row_stop_id,
+                        "broker_stop_order_id": row_broker_stop_id,
+                        "broker_stop_qty": row_broker_stop_qty,
+                        "software_stop_qty": software_frac_qty,
                         "stop_price": row_stop_px,
+                        "stop_basis_qty": pos["qty"] if row_stop_px is not None else None,
+                        "stop_basis_avg_entry": (
+                            pos["avg_entry_price"] if row_stop_px is not None else None
+                        ),
                         "updated_at": now,
                     }
                 )
-            self.db.replace_live_positions(live_pos_rows)
+            self.db.replace_live_positions(live_pos_rows, skip_if_unchanged=True)
 
         has_changes = bool(
             position_diffs
@@ -3201,6 +4542,7 @@ class AlpacaBroker:
             updated_orders=updated_orders,
             failed_orders=failed_orders,
             missing_stop_symbols=missing_stop_symbols,
+            split_adjusted_symbols=split_adjusted_symbols,
             untouched_blackout_positions=untouched_blackout_positions,
             untouched_blackout_orders=untouched_blackout_orders,
             stop_sync_result=stop_sync_result,
@@ -3288,7 +4630,17 @@ class AlpacaBroker:
 
             _, software_frac_qty = self._split_hybrid_stop_quantities(signed_qty)
             db_pos = db_positions.get(sym)
-            same_side_db_stop = _same_side_db_stop_price(db_pos, signed_qty)
+            has_fills = (
+                _has_symbol_recent_fills(self.db, sym, str(db_pos.get("updated_at") or ""))
+                if db_pos is not None
+                else False
+            )
+            same_side_db_stop = _same_side_db_stop_price(
+                db_pos,
+                signed_qty,
+                broker_avg_entry=pos["avg_entry_price"],
+                has_recent_fills=has_fills,
+            )
             is_watched = (
                 software_frac_qty > 0.0
                 or (db_pos is not None and db_pos.get("stop_order_id") == SOFTWARE_STOP_ORDER_ID)
@@ -3368,6 +4720,8 @@ class AlpacaBroker:
             ).hexdigest()[:6]
             chosen_cid: str | None = None
             sub_order: Any | None = None
+            prior_attempt_filled = 0.0
+            remaining_unprotected_qty = unprotected_qty
             for attempt in range(20):
                 leg_name = f"sw{leg_tag}" if attempt == 0 else f"sw{leg_tag}s{attempt}"
                 cand_cid = build_client_order_id(
@@ -3380,7 +4734,16 @@ class AlpacaBroker:
                 existing_order = self._fetch_order_by_client_id(cand_cid)
                 if existing_order is not None:
                     existing_status = _enum_str(getattr(existing_order, "status", ""))
-                    if existing_status in _OPEN_ORDER_STATUSES:
+                    existing_f_qty = _req_float(getattr(existing_order, "filled_qty", 0.0))
+                    if existing_status in _OPEN_ORDER_STATUSES or existing_status == "filled":
+                        chosen_cid = cand_cid
+                        sub_order = existing_order
+                        break
+                    prior_attempt_filled += existing_f_qty
+                    remaining_unprotected_qty = max(
+                        0.0, round(unprotected_qty - prior_attempt_filled, 6)
+                    )
+                    if remaining_unprotected_qty <= _MIN_STOP_QTY:
                         chosen_cid = cand_cid
                         sub_order = existing_order
                         break
@@ -3394,16 +4757,23 @@ class AlpacaBroker:
                 logger.error("alpaca_software_stop_cid_exhausted", symbol=sym, error=cid_err)
                 continue
 
+            sub_req_qty = (
+                (_opt_float(getattr(sub_order, "qty", None)) or remaining_unprotected_qty)
+                if sub_order is not None
+                else remaining_unprotected_qty
+            )
             try:
                 if sub_order is None:
                     mkt_req = MarketOrderRequest(
                         symbol=sym,
-                        qty=unprotected_qty,
+                        qty=remaining_unprotected_qty,
                         side=AlpacaOrderSide.SELL,
                         time_in_force=TimeInForce.DAY,
                         client_order_id=chosen_cid,
                     )
-                    sub_order = self.trading_client.submit_order(mkt_req)
+                    sub_order = self._call_with_retry(
+                        functools.partial(self.trading_client.submit_order, mkt_req)
+                    )
                 latest_sw_order = sub_order
                 b_id, status, f_qty, f_px, _ = self._persist_broker_order(
                     sub_order,
@@ -3412,7 +4782,7 @@ class AlpacaBroker:
                     symbol=sym,
                     side=OrderSide.sell,
                     order_type="market",
-                    qty=unprotected_qty,
+                    qty=sub_req_qty,
                     reference_price=mark_px,
                     is_risk_reducing=True,
                     stop_price=stop_px,
@@ -3432,16 +4802,16 @@ class AlpacaBroker:
                             symbol=sym,
                             side=OrderSide.sell,
                             order_type="market",
-                            qty=unprotected_qty,
+                            qty=sub_req_qty,
                             reference_price=mark_px,
                             is_risk_reducing=True,
                             stop_price=stop_px,
                         )
                 sw_err: str | None = None
-                if _is_order_terminal_failure(status, f_qty, unprotected_qty):
+                if _is_order_terminal_failure(status, f_qty, sub_req_qty):
                     sw_err = (
                         f"{sym}: software stop order {chosen_cid} {status} "
-                        f"(filled={f_qty:.6g}/{unprotected_qty:.6g})"
+                        f"(filled={f_qty:.6g}/{sub_req_qty:.6g})"
                     )
                     self._persist_broker_order(
                         latest_sw_order,
@@ -3450,7 +4820,7 @@ class AlpacaBroker:
                         symbol=sym,
                         side=OrderSide.sell,
                         order_type="market",
-                        qty=unprotected_qty,
+                        qty=sub_req_qty,
                         reference_price=mark_px,
                         is_risk_reducing=True,
                         stop_price=stop_px,
@@ -3461,7 +4831,7 @@ class AlpacaBroker:
                         side=OrderSide.sell,
                         client_order_id=chosen_cid,
                         status=status,
-                        requested_qty=unprotected_qty,
+                        requested_qty=sub_req_qty,
                         filled_qty=f_qty,
                         is_risk_reducing=True,
                         error=sw_err,
@@ -3471,7 +4841,7 @@ class AlpacaBroker:
                 triggered.append(
                     SoftwareStopExecution(
                         symbol=sym,
-                        qty=unprotected_qty,
+                        qty=sub_req_qty,
                         trigger_price=mark_px,
                         stop_price=stop_px,
                         client_order_id=chosen_cid,
@@ -3696,7 +5066,11 @@ class AlpacaBroker:
                     frac_qty = round(max(0.0, close_qty - whole_qty), 6)
                     if whole_qty >= 1.0:
                         ext_px = self._compute_limit_price_with_collar(
-                            sym, close_side, ref_px, extended_hours_collar_bps
+                            sym,
+                            close_side,
+                            ref_px,
+                            extended_hours_collar_bps,
+                            max_quote_age_minutes=15.0,
                         )
                         legs_to_submit.append(("eh", whole_qty, "limit", ext_px, True))
                     if frac_qty >= _MIN_STOP_QTY:
@@ -3710,14 +5084,39 @@ class AlpacaBroker:
                     if not market_open:
                         queued_for_rth_open = True
 
+                bucket_5m = int(now.timestamp() // 300)
                 for leg_suffix, leg_qty, leg_otype, leg_limit_px, leg_ext_hours in legs_to_submit:
-                    cid = build_client_order_id(
-                        session_date,
-                        checkpoint,
-                        sym,
-                        close_side,
-                        leg=f"{leg_suffix}{uuid.uuid4().hex[:6]}",
-                    )
+                    leg_digest = hashlib.sha1(
+                        f"flat:{bucket_5m}:{clean_reason}:{sym}:{close_qty:.6f}:{leg_suffix}".encode()
+                    ).hexdigest()[:6]
+                    cid: str | None = None
+                    for attempt in range(20):
+                        cand_leg = (
+                            f"{leg_suffix}{leg_digest}"
+                            if attempt == 0
+                            else f"{leg_suffix}{leg_digest}s{attempt}"
+                        )
+                        cand_cid = build_client_order_id(
+                            session_date,
+                            checkpoint,
+                            sym,
+                            close_side,
+                            leg=cand_leg,
+                        )
+                        if (
+                            self._fetch_order_by_client_id(cand_cid) is None
+                            and self.db.get_live_order(cand_cid) is None
+                        ):
+                            cid = cand_cid
+                            break
+                    if cid is None:
+                        cid = build_client_order_id(
+                            session_date,
+                            checkpoint,
+                            sym,
+                            close_side,
+                            leg=f"{leg_suffix}{leg_digest}x",
+                        )
                     try:
                         req: LimitOrderRequest | MarketOrderRequest
                         if leg_otype == "limit":

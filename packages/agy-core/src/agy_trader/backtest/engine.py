@@ -13,8 +13,6 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-_NY_TZ = ZoneInfo("America/New_York")
-
 from agy_trader.core.config import AppConfig, BacktestConfig, RiskConfig, StrategyConfig
 from agy_trader.core.models import (
     AssetRiskMetadata,
@@ -46,6 +44,8 @@ from .metrics import (
     SimulatedTrade,
     compute_backtest_metrics,
 )
+
+_NY_TZ = ZoneInfo("America/New_York")
 
 # Trailing bar window passed to FeatureEngine (~300 bars -> <0.0005% boundary weight on EMA50)
 _FEATURE_LOOKBACK_BARS = 300
@@ -1446,6 +1446,11 @@ class BacktestEngine:
             else ({s: m.sector for s, m in self.universe_meta.items()} if self.universe_meta else None)
         )
 
+        include_peer_corrs = (
+            strat_cfg.max_pair_corr_60d is not None
+            or strat_cfg.corr_penalty_eta > 0.0
+            or strat_cfg.portfolio_vol_target_ann is not None
+        )
         signals = feature_engine.build_signals(
             as_of=ts,
             bars_by_symbol=pit_bars,
@@ -1458,6 +1463,7 @@ class BacktestEngine:
             universe_symbols=eff_universe_syms,
             symbol_sectors=eff_sectors,
             sector_etf_map=sector_etf_map,
+            include_peer_corrs=include_peer_corrs,
         )
 
         if strat_cfg.w_pead > 0.0 and signals:

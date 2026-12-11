@@ -32,19 +32,22 @@ class ControlPlane:
         reason: str = "",
         now: datetime | None = None,
     ) -> ControlDials:
-        if not reason.strip():
+        clean_reason = reason.strip()
+        if not clean_reason:
             raise ControlPlaneError("A non-empty reason is required for all control plane changes")
-        current = self.db.get_control_dials()
-        updated = ControlDials(
-            pause_new_entries=current.pause_new_entries,
-            exposure_multiplier=multiplier,
-            allow_shorting=current.allow_shorting,
-            blacklisted_symbols=dict(current.blacklisted_symbols),
-            updated_by=actor,
-            reason=reason.strip(),
-            updated_at=ensure_utc(now) if now is not None else datetime.now(UTC),
-        )
-        return self.db.update_control_dials(updated, actor=actor, reason=reason.strip())
+        now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            return current.model_copy(
+                update={
+                    "exposure_multiplier": multiplier,
+                    "updated_by": actor,
+                    "reason": clean_reason,
+                    "updated_at": now_utc,
+                }
+            )
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
 
     def set_pause(
         self,
@@ -54,19 +57,24 @@ class ControlPlane:
         reason: str = "",
         now: datetime | None = None,
     ) -> ControlDials:
-        if not reason.strip():
+        clean_reason = reason.strip()
+        if not clean_reason:
             raise ControlPlaneError("A non-empty reason is required for all control plane changes")
-        current = self.db.get_control_dials()
-        updated = ControlDials(
-            pause_new_entries=paused,
-            exposure_multiplier=current.exposure_multiplier,
-            allow_shorting=current.allow_shorting,
-            blacklisted_symbols=dict(current.blacklisted_symbols),
-            updated_by=actor,
-            reason=reason.strip(),
-            updated_at=ensure_utc(now) if now is not None else datetime.now(UTC),
-        )
-        return self.db.update_control_dials(updated, actor=actor, reason=reason.strip())
+        now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            updates: dict[str, object] = {
+                "pause_new_entries": paused,
+                "updated_by": actor,
+                "reason": clean_reason,
+                "updated_at": now_utc,
+            }
+            if not paused:
+                updates["daily_loss_halt_session"] = None
+                updates["drawdown_halt_until_session"] = None
+            return current.model_copy(update=updates)
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
 
     def set_shorting(
         self,
@@ -76,19 +84,22 @@ class ControlPlane:
         reason: str = "",
         now: datetime | None = None,
     ) -> ControlDials:
-        if not reason.strip():
+        clean_reason = reason.strip()
+        if not clean_reason:
             raise ControlPlaneError("A non-empty reason is required for all control plane changes")
-        current = self.db.get_control_dials()
-        updated = ControlDials(
-            pause_new_entries=current.pause_new_entries,
-            exposure_multiplier=current.exposure_multiplier,
-            allow_shorting=enabled,
-            blacklisted_symbols=dict(current.blacklisted_symbols),
-            updated_by=actor,
-            reason=reason.strip(),
-            updated_at=ensure_utc(now) if now is not None else datetime.now(UTC),
-        )
-        return self.db.update_control_dials(updated, actor=actor, reason=reason.strip())
+        now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            return current.model_copy(
+                update={
+                    "allow_shorting": enabled,
+                    "updated_by": actor,
+                    "reason": clean_reason,
+                    "updated_at": now_utc,
+                }
+            )
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
 
     def add_blacklist(
         self,
@@ -99,7 +110,8 @@ class ControlPlane:
         reason: str = "",
         now: datetime | None = None,
     ) -> ControlDials:
-        if not reason.strip():
+        clean_reason = reason.strip()
+        if not clean_reason:
             raise ControlPlaneError("A non-empty reason is required for all control plane changes")
         if not math.isfinite(hours) or hours <= 0.0 or hours > 24.0 * 30.0:
             raise ControlPlaneError("Blacklist duration hours must be finite and in (0, 720]")
@@ -107,20 +119,20 @@ class ControlPlane:
         if not cleaned:
             raise ControlPlaneError("Symbol must not be empty")
         now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
-        current = self.db.get_control_dials()
-        # Prune already-expired entries while adding the new expiry
-        new_map = {k: v for k, v in current.blacklisted_symbols.items() if v > now_utc}
-        new_map[cleaned] = now_utc + timedelta(hours=hours)
-        updated = ControlDials(
-            pause_new_entries=current.pause_new_entries,
-            exposure_multiplier=current.exposure_multiplier,
-            allow_shorting=current.allow_shorting,
-            blacklisted_symbols=new_map,
-            updated_by=actor,
-            reason=reason.strip(),
-            updated_at=now_utc,
-        )
-        return self.db.update_control_dials(updated, actor=actor, reason=reason.strip())
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            new_map = {k: v for k, v in current.blacklisted_symbols.items() if v > now_utc}
+            new_map[cleaned] = now_utc + timedelta(hours=hours)
+            return current.model_copy(
+                update={
+                    "blacklisted_symbols": new_map,
+                    "updated_by": actor,
+                    "reason": clean_reason,
+                    "updated_at": now_utc,
+                }
+            )
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
 
     def remove_blacklist(
         self,
@@ -130,26 +142,103 @@ class ControlPlane:
         reason: str = "",
         now: datetime | None = None,
     ) -> ControlDials:
-        if not reason.strip():
+        clean_reason = reason.strip()
+        if not clean_reason:
             raise ControlPlaneError("A non-empty reason is required for all control plane changes")
         cleaned = symbol.strip().upper()
         if not cleaned:
             raise ControlPlaneError("Symbol must not be empty")
         now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
-        current = self.db.get_control_dials()
-        new_map = {
-            k: v for k, v in current.blacklisted_symbols.items() if k != cleaned and v > now_utc
-        }
-        updated = ControlDials(
-            pause_new_entries=current.pause_new_entries,
-            exposure_multiplier=current.exposure_multiplier,
-            allow_shorting=current.allow_shorting,
-            blacklisted_symbols=new_map,
-            updated_by=actor,
-            reason=reason.strip(),
-            updated_at=now_utc,
-        )
-        return self.db.update_control_dials(updated, actor=actor, reason=reason.strip())
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            new_map = {
+                k: v for k, v in current.blacklisted_symbols.items() if k != cleaned and v > now_utc
+            }
+            return current.model_copy(
+                update={
+                    "blacklisted_symbols": new_map,
+                    "updated_by": actor,
+                    "reason": clean_reason,
+                    "updated_at": now_utc,
+                }
+            )
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
+
+    def set_transient_risk_halts(
+        self,
+        *,
+        pause_new_entries: bool,
+        daily_loss_halt_session: str | None = None,
+        drawdown_halt_until_session: str | None = None,
+        hwm_override_equity: float | None = None,
+        hwm_override_at: datetime | None = None,
+        actor: str = "risk_kill_switch",
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> ControlDials:
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise ControlPlaneError("A non-empty reason is required for risk halt updates")
+        now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            updates: dict[str, object] = {
+                "pause_new_entries": pause_new_entries,
+                "daily_loss_halt_session": daily_loss_halt_session,
+                "drawdown_halt_until_session": drawdown_halt_until_session,
+                "updated_by": actor,
+                "reason": clean_reason,
+                "updated_at": now_utc,
+            }
+            if hwm_override_equity is not None:
+                updates["hwm_override_equity"] = float(hwm_override_equity)
+                updates["hwm_override_at"] = (
+                    ensure_utc(hwm_override_at) if hwm_override_at is not None else now_utc
+                )
+            return current.model_copy(update=updates)
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
+
+    def reset_hwm(
+        self,
+        *,
+        equity: float | None = None,
+        unpause: bool = True,
+        actor: str = "ops",
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> ControlDials:
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise ControlPlaneError("A non-empty reason is required for HWM reset")
+        now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
+        resolved_equity = equity
+        if resolved_equity is None:
+            latest = self.db.get_latest_portfolio_snapshot()
+            if latest is None or float(latest["equity"]) <= 0.0:
+                raise ControlPlaneError(
+                    "Cannot reset HWM without explicit --equity when no portfolio snapshot exists"
+                )
+            resolved_equity = float(latest["equity"])
+        if not math.isfinite(resolved_equity) or resolved_equity <= 0.0:
+            raise ControlPlaneError(f"Invalid HWM reset equity: {resolved_equity!r}")
+
+        def _mutator(current: ControlDials) -> ControlDials:
+            updates: dict[str, object] = {
+                "hwm_override_equity": float(resolved_equity),
+                "hwm_override_at": now_utc,
+                "updated_by": actor,
+                "reason": clean_reason,
+                "updated_at": now_utc,
+            }
+            if unpause:
+                updates["pause_new_entries"] = False
+                updates["daily_loss_halt_session"] = None
+                updates["drawdown_halt_until_session"] = None
+            return current.model_copy(update=updates)
+
+        return self.db.mutate_control_dials(_mutator, actor=actor, reason=clean_reason)
 
     def authorize_service_restart(
         self,

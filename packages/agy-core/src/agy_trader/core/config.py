@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Literal
@@ -300,3 +301,29 @@ def load_universe(config_dir: Path) -> list[UniverseSymbol]:
     if not isinstance(entries, list):
         raise TypeError(f"Expected 'symbols' list in {universe_path}")
     return [UniverseSymbol.model_validate(item) for item in entries]
+
+
+def resolve_repo_env_file(
+    config_dir: Path | None = None,
+    explicit_env_file: Path | None = None,
+) -> tuple[Path | None, bool]:
+    """Resolve the active .env path and whether its presence is required."""
+    if explicit_env_file is not None:
+        return Path(explicit_env_file), True
+    raw_override = os.environ.get("AGY_ENV_FILE")
+    if raw_override is not None:
+        env_override = raw_override.strip()
+        if not env_override or env_override.lower() == "none":
+            cwd_env = Path(".env")
+            return (cwd_env, True) if cwd_env.exists() else (None, False)
+        return Path(env_override), True
+    cwd_env = Path(".env")
+    if cwd_env.exists():
+        return cwd_env, True
+    if config_dir is not None and "PYTEST_CURRENT_TEST" not in os.environ:
+        cfg_path = Path(config_dir)
+        for parent in (cfg_path.parent, cfg_path.resolve().parent):
+            cfg_env = parent / ".env"
+            if cfg_env.exists():
+                return cfg_env, True
+    return None, False
